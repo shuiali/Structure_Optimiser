@@ -31,6 +31,9 @@ export const App: React.FC = () => {
     spotVolBeta,
     termTiltPct,
     useRealisticSlippage,
+    pricingMode,
+    applyBetaAtExpiry,
+    timeAnchor,
     zoomMinPrice,
     zoomMaxPrice,
     scanError,
@@ -80,6 +83,9 @@ export const App: React.FC = () => {
       spotVolBeta,
       termTiltPct,
       useRealisticSlippage,
+      pricingMode,
+      applyBetaAtExpiry,
+      timeAnchorIso: timeAnchor,
     }),
     [
       spot,
@@ -90,6 +96,9 @@ export const App: React.FC = () => {
       spotVolBeta,
       termTiltPct,
       useRealisticSlippage,
+      pricingMode,
+      applyBetaAtExpiry,
+      timeAnchor,
     ]
   );
 
@@ -227,7 +236,9 @@ export const App: React.FC = () => {
                     </span>
                   </span>
 
-                  <span>
+                  <span
+                    title={`Broker BPR: $${bundle.estimatedBrokerBpr.toFixed(0)} | Worst Loss: $${bundle.modelledWorstLoss.toFixed(0)} | -12% Crush Stress: $${bundle.stressLoss12PctCrush.toFixed(0)} | Net Debit: $${bundle.netDebit.toFixed(0)}`}
+                  >
                     <span className="text-[#94a3b8] font-sans mr-1">BPR:</span>
                     <span className="text-amber-300 font-semibold">
                       ${bundle.capital.toFixed(0)}

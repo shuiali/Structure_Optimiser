@@ -31,13 +31,21 @@ from backend.optimizers import (
 from backend.paper_db import PaperTradeDB
 from backend.pricing import (
     ET,
+    RISK_FREE_RATE,
     OptionContract,
+    QuoteHygieneConfig,
+    black76_greeks_scalar,
     black76_price_scalar,
     calibrate_chain_black76,
+    classify_data_source,
+    compute_capital_breakdown,
     compute_dte,
+    effective_decay_days,
     estimate_defined_risk_capital,
+    forward_variance_conserved_iv,
     price_structure_grid,
     run_truth_audit,
+    validate_and_filter_quotes,
     verify_cumulative_defined_risk,
 )
 from backend.synthetic_feed import generate_synthetic_chain
@@ -637,6 +645,509 @@ def test_strict_audit_tier_ranking_order():
     ]
     ranked = rank_candidates(cands)
     assert [r["id"] for r in ranked] == ["pass_hi", "pass_lo", "warn_hi", "warn_lo", "fail_hi"]
+
+
+def test_forward_variance_conserved_iv_contango_vs_backwardation_parity():
+    """
+    Phase 1 Acceptance 1:
+      - Contango chain (5d ATM 22%, 26d ATM 24%, 26d OTM Call 19.5%) -> returns 19.5% unchanged
+        in both Python and TypeScript.
+      - Backwardated chain (5d ATM 35%, 26d ATM 22%, 26d OTM Call 19.5%) -> scales via ATM variance ratio
+        identically in Python and TypeScript.
+    """
+    py_contango = forward_variance_conserved_iv(
+        iv_j=0.195, leg_dte=26.0, front_dte=5.0, front_atm_iv=0.22, days_forward=3.0, back_atm_iv=0.24
+    )
+    assert py_contango == pytest.approx(0.195, abs=1e-12)
+
+    py_back = forward_variance_conserved_iv(
+        iv_j=0.195, leg_dte=26.0, front_dte=5.0, front_atm_iv=0.35, days_forward=3.0, back_atm_iv=0.22
+    )
+    assert py_back < 0.195
+
+    root_dir = Path(__file__).resolve().parent.parent.parent
+    ts_module_url = (root_dir / "frontend" / "src" / "math" / "black76.ts").as_uri()
+    node_script = f"""
+import {{ forwardVarianceConservedIv }} from {json.dumps(ts_module_url)};
+const c = forwardVarianceConservedIv(0.195, 26.0, 5.0, 0.22, 3.0, 0.24);
+const b = forwardVarianceConservedIv(0.195, 26.0, 5.0, 0.35, 3.0, 0.22);
+console.log(JSON.stringify({{ c, b }}));
+"""
+    proc = subprocess.run(
+        ["node", "--input-type=module", "-e", node_script],
+        cwd=str(root_dir),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    res = json.loads(proc.stdout.strip())
+    assert res["c"] == pytest.approx(0.195, abs=1e-12)
+    assert abs(res["b"] - py_back) < 1e-6
+
+
+def test_no_false_dividend_hallucination_on_jittery_non_dividend_stock():
+    """
+    Phase 1 Acceptance 2:
+      Non-dividend $350 stock with $0.25 bid-ask jitter across 1.5d, 5d, 14d, 28d ->
+      0 dividends detected and carry_rate stays inside [r - 0.04, r + 0.04].
+      Also verifies a transient single-expiration -$0.80 dip that reverts does not emit a dividend.
+    """
+    import math
+
+    spot = 350.0
+    r = RISK_FREE_RATE
+    today = date(2026, 12, 13)
+    specs = [
+        ("2026-12-15", 1.5, -0.25),
+        ("2026-12-18", 5.0, +0.25),
+        ("2026-12-27", 14.0, -0.20),
+        ("2027-01-10", 28.0, +0.20),
+    ]
+
+    def build_chain(exp_specs):
+        out = []
+        for exp, dte, jitter in exp_specs:
+            T = dte / 365.0
+            F = spot * math.exp(r * T) + jitter
+            for K in [345.0, 350.0, 355.0]:
+                for right in ("C", "P"):
+                    p = black76_price_scalar(F, K, T, 0.24, right, r)
+                    out.append(
+                        OptionContract(
+                            symbol=f"NVDA_{exp}_{int(K)}{right}",
+                            expiration=exp,
+                            dte=dte,
+                            strike=K,
+                            right=right,
+                            bid=round(max(0.05, p - 0.05), 2),
+                            ask=round(p + 0.05, 2),
+                            mid=round(p, 4),
+                            iv=0.24,
+                            delta=0.5 if right == "C" else -0.5,
+                            gamma=0.02,
+                            theta=-0.2,
+                            vega=0.3,
+                        )
+                    )
+        return out
+
+    curve, _ = calibrate_chain_black76(spot, build_chain(specs), r=r, today_ref=today)
+    assert len(curve.dividends) == 0, f"Unexpected false dividends: {curve.dividends}"
+    for exp, info in curve.by_exp.items():
+        assert r - 0.04 - 1e-9 <= info.carry_rate <= r + 0.04 + 1e-9, (
+            f"Carry rate {info.carry_rate} out of bounds for {exp}"
+        )
+
+    # Transient single-exp -$0.80 dip that reverts on the next expiration must NOT emit a dividend
+    transient_specs = [
+        ("2026-12-15", 1.5, -0.80),
+        ("2026-12-18", 5.0, +0.05),
+        ("2026-12-27", 14.0, 0.0),
+    ]
+    curve_tr, _ = calibrate_chain_black76(spot, build_chain(transient_specs), r=r, today_ref=today)
+    assert len(curve_tr.dividends) == 0
+
+
+def test_optionstrat_ghost_and_mode_t0_and_trading_hours_decay():
+    """
+    Phase 1 Acceptance 3:
+      - constIvGhostPnl at T+0, S = spot equals $0.00 +- $0.01 regardless of slippage/beta/global/tilt.
+      - pricingMode: 'optionstrat' at T+0, S = spot equals $0.00 +- $0.01.
+      - expiryPnl defaults to beta = 0 (matches OptionStrat expiration tent).
+      - tradingHoursOnly matches calendar decay at t=0 and t=frontDte while differing in between.
+    """
+    spot, curve, contracts = generate_synthetic_chain(
+        symbol="SPY", spot=704.0, min_dte=2.0, max_dte=28.0, term_regime="normal", dividend_amount=0.0
+    )
+    by_exp = group_by_exp(contracts)
+    cands = search_custom_3leg(by_exp, spot, curve, 3.0, -1.0, 0.0)
+    assert len(cands) > 0
+    cand = cands[0]
+
+    ts_legs = [
+        {
+            "uid": f"l_{i}",
+            "enabled": True,
+            "symbol": l["symbol"],
+            "expiration": l["expiration"],
+            "dte": l["dte"],
+            "strike": l["strike"],
+            "right": l["right"],
+            "qty": l["qty"],
+            "bid": l["bid"],
+            "ask": l["ask"],
+            "mid": l["mid"],
+            "entryPrice": l["entry_price"],
+            "baseIvPct": l["iv"],
+            "currentIvPct": l["iv"],
+            "ivLocked": False,
+            "oi": l["oi"],
+            "volume": l["volume"],
+        }
+        for i, l in enumerate(cand["legs"])
+    ]
+    front_dte = min(l["dte"] for l in ts_legs)
+    anchor_iso = "2026-12-14T09:30:00-05:00"
+
+    root_dir = Path(__file__).resolve().parent.parent.parent
+    ts_module_url = (root_dir / "frontend" / "src" / "math" / "black76.ts").as_uri()
+    payload = json.dumps(
+        {
+            "legs": ts_legs,
+            "spot": spot,
+            "curve": curve.to_dict(),
+            "frontDte": front_dte,
+            "anchorIso": anchor_iso,
+        }
+    )
+    node_script = f"""
+import {{
+  computeFullPayoffBundle,
+  effectiveDecayDays,
+  evaluatePositionAtPoint,
+}} from {json.dumps(ts_module_url)};
+const d = {payload};
+const baseParams = {{
+  spot: d.spot,
+  curve: d.curve,
+  daysForward: 0.0,
+  tradingHoursOnly: false,
+  globalIvOffsetPct: 3.5,
+  spotVolBeta: -1.4,
+  termTiltPct: 2.5,
+  useRealisticSlippage: true,
+  pricingMode: 'realistic',
+  applyBetaAtExpiry: false,
+  timeAnchorIso: d.anchorIso,
+}};
+// Evaluate bundle directly centered around spot so an exact grid index hits spot
+const bGhost = computeFullPayoffBundle(d.legs, baseParams, d.spot - 20, d.spot + 20, 101);
+const ghostAtSpot = bGhost.constIvGhostPnl[50];
+
+const optStratBundle = computeFullPayoffBundle(
+  d.legs,
+  {{ ...baseParams, globalIvOffsetPct: 0, termTiltPct: 0, pricingMode: 'optionstrat' }},
+  d.spot - 20,
+  d.spot + 20,
+  101
+);
+const optStratAtSpot = optStratBundle.selectedPnl[50];
+
+// Verify expiryPnl matches beta=0 at a non-spot price
+const expBeta0 = evaluatePositionAtPoint(d.legs, d.spot - 15, d.frontDte, baseParams, 0.0).pnl;
+const expGrid = computeFullPayoffBundle(d.legs, baseParams, d.spot - 15, d.spot + 15, 3).expiryPnl[0];
+
+// Trading hours decay boundaries & midpoint
+const th0 = effectiveDecayDays(0.0, d.frontDte, true, d.anchorIso);
+const thMid = effectiveDecayDays(0.25, d.frontDte, true, d.anchorIso);
+const thEnd = effectiveDecayDays(d.frontDte, d.frontDte, true, d.anchorIso);
+
+console.log(JSON.stringify({{ ghostAtSpot, optStratAtSpot, expBeta0, expGrid, th0, thMid, thEnd }}));
+"""
+    proc = subprocess.run(
+        ["node", "--input-type=module", "-e", node_script],
+        cwd=str(root_dir),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    out = json.loads(proc.stdout.strip())
+    assert abs(out["ghostAtSpot"]) <= 0.01, f"Ghost at T+0 spot = {out['ghostAtSpot']}"
+    assert abs(out["optStratAtSpot"]) <= 0.01, f"OptionStrat mode at T+0 spot = {out['optStratAtSpot']}"
+    assert abs(out["expBeta0"] - out["expGrid"]) < 1e-6
+
+    py_th0 = effective_decay_days(0.0, front_dte, True, datetime.fromisoformat(anchor_iso))
+    py_th_mid = effective_decay_days(0.25, front_dte, True, datetime.fromisoformat(anchor_iso))
+    py_th_end = effective_decay_days(front_dte, front_dte, True, datetime.fromisoformat(anchor_iso))
+    assert abs(out["th0"] - py_th0) < 1e-9
+    assert abs(out["thMid"] - py_th_mid) < 1e-6
+    assert abs(out["thEnd"] - py_th_end) < 1e-9
+    assert out["thMid"] > 0.25
+
+
+def test_golden_python_ts_parity_capital_greeks_and_zoom_invariance():
+    """
+    Phase 1 Acceptance 4:
+      - Golden parity: Python & TypeScript agree on per-leg price, P&L, Greeks (delta, gamma, theta, vega),
+        net_debit, estimated_broker_bpr, modelled_worst_loss, stress_loss_12pct_crush, and capital within $0.05.
+      - Zoom invariance: zooming computeFullPayoffBundle across 3 different ranges changes POP/EV/buffer/
+        triggers/capital by 0.00.
+    """
+    spot, curve, contracts = generate_synthetic_chain(
+        symbol="SPY",
+        spot=704.0,
+        min_dte=3.0,
+        max_dte=35.0,
+        term_regime="backwardation",
+        dividend_amount=1.75,
+        dividend_dte=12.0,
+        today_ref=date(2026, 12, 13),
+    )
+    by_exp = group_by_exp(contracts)
+    cands = search_triple_expiration(by_exp, spot, curve, 3.0, -1.0, 0.0)
+    assert len(cands) > 0
+    raw_legs = cands[0]["_raw_legs"]
+
+    cap_py = compute_capital_breakdown(raw_legs, spot, curve)
+    days_fwd = 2.0
+    S_test = 696.5
+    py_pnl = float(
+        price_structure_grid(
+            raw_legs, spot, np.array([S_test]), days_fwd, curve=curve, spot_vol_beta=-1.0
+        )[0]
+    )
+
+    # Per-leg Black-76 price & Greeks at S_test, days_fwd=0 (or days_fwd=2.0 with beta=0)
+    py_leg_metrics = []
+    for c, q in raw_legs:
+        rem_dte = max(c.dte - days_fwd, 0.0)
+        F = float(curve.project_forward(c.expiration, spot, days_fwd))
+        dF_dS = curve.dF_dS(c.expiration, days_fwd)
+        info = curve.by_exp[c.expiration]
+        front_dte = min(leg.dte for leg, _ in raw_legs)
+        front_atm_iv = curve.by_exp[min(raw_legs, key=lambda x: x[0].dte)[0].expiration].atm_iv
+        eff_iv = forward_variance_conserved_iv(
+            c.iv, c.dte, front_dte, front_atm_iv, days_fwd, back_atm_iv=info.atm_iv
+        )
+        p, d, g, t, v = black76_greeks_scalar(
+            F, c.strike, rem_dte, eff_iv, c.right, curve.risk_free_rate, dF_dS, info.carry_rate
+        )
+        py_leg_metrics.append({"price": p, "delta": d, "gamma": g, "theta": t, "vega": v})
+
+    ts_legs = [
+        {
+            "uid": f"l_{idx}",
+            "enabled": True,
+            "symbol": c.symbol,
+            "expiration": c.expiration,
+            "dte": c.dte,
+            "strike": c.strike,
+            "right": c.right,
+            "qty": q,
+            "bid": c.bid,
+            "ask": c.ask,
+            "mid": c.mid,
+            "entryPrice": c.mid + (0.30 * max(0.0, (c.ask - c.bid) * 0.5) * (1 if q > 0 else -1)),
+            "baseIvPct": c.iv * 100.0,
+            "currentIvPct": c.iv * 100.0,
+            "ivLocked": False,
+            "oi": c.oi,
+            "volume": c.volume,
+        }
+        for idx, (c, q) in enumerate(raw_legs)
+    ]
+
+    root_dir = Path(__file__).resolve().parent.parent.parent
+    ts_module_url = (root_dir / "frontend" / "src" / "math" / "black76.ts").as_uri()
+    payload = json.dumps(
+        {
+            "legs": ts_legs,
+            "spot": spot,
+            "sTest": S_test,
+            "daysFwd": days_fwd,
+            "curve": curve.to_dict(),
+        }
+    )
+    node_script = f"""
+import {{
+  black76GreeksScalar,
+  computeCapitalBreakdown,
+  computeFullPayoffBundle,
+  evaluatePositionAtPoint,
+  forwardVarianceConservedIv,
+  projectForward,
+}} from {json.dumps(ts_module_url)};
+const d = {payload};
+const params = {{
+  spot: d.spot,
+  curve: d.curve,
+  daysForward: d.daysFwd,
+  tradingHoursOnly: false,
+  globalIvOffsetPct: 0,
+  spotVolBeta: -1.0,
+  termTiltPct: 0,
+  useRealisticSlippage: true,
+}};
+const cap = computeCapitalBreakdown(d.legs, d.spot, d.curve);
+const pt = evaluatePositionAtPoint(d.legs, d.sTest, d.daysFwd, params);
+const spotPt = evaluatePositionAtPoint(d.legs, d.spot, d.daysFwd, params);
+
+const frontDte = Math.min(...d.legs.map((l) => l.dte));
+const frontLeg = d.legs.find((l) => Math.abs(l.dte - frontDte) < 1e-6);
+const frontAtmIv = d.curve.expirations[frontLeg.expiration].atm_iv;
+
+const legGreeks = d.legs.map((l) => {{
+  const remDte = Math.max(l.dte - d.daysFwd, 0.0);
+  const pf = projectForward(d.curve, l.expiration, l.dte, d.spot, d.daysFwd);
+  const backAtmIv = d.curve.expirations[l.expiration]?.atm_iv ?? null;
+  const effIv = forwardVarianceConservedIv(l.currentIvPct / 100.0, l.dte, frontDte, frontAtmIv, d.daysFwd, backAtmIv);
+  return black76GreeksScalar(pf.F, l.strike, remDte, effIv, l.right, pf.r, pf.dF_dS, pf.carryRate);
+}});
+
+const bDefault = computeFullPayoffBundle(d.legs, params);
+const bNarrow = computeFullPayoffBundle(d.legs, params, d.spot * 0.985, d.spot * 1.015, 181);
+const bWide = computeFullPayoffBundle(d.legs, params, d.spot * 0.75, d.spot * 1.25, 181);
+
+console.log(JSON.stringify({{ cap, pnlTest: pt.pnl, spotPt, legGreeks, bDefault, bNarrow, bWide }}));
+"""
+    proc = subprocess.run(
+        ["node", "--input-type=module", "-e", node_script],
+        cwd=str(root_dir),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    ts_res = json.loads(proc.stdout.strip())
+
+    # 1. Capital parity within $0.05
+    ts_cap = ts_res["cap"]
+    assert abs(ts_cap["netDebit"] - cap_py.net_debit) < 0.05
+    assert abs(ts_cap["estimatedBrokerBpr"] - cap_py.estimated_broker_bpr) < 0.05
+    assert abs(ts_cap["modelledWorstLoss"] - cap_py.modelled_worst_loss) < 0.05
+    assert abs(ts_cap["stressLoss12PctCrush"] - cap_py.stress_loss_12pct_crush) < 0.05
+    assert abs(ts_cap["capital"] - cap_py.capital) < 0.05
+
+    # 2. Structure P&L parity within $0.05
+    assert abs(ts_res["pnlTest"] - py_pnl) < 0.05
+
+    # 3. Per-leg price & Greeks parity
+    for py_g, ts_g in zip(py_leg_metrics, ts_res["legGreeks"]):
+        assert abs(py_g["price"] - ts_g["price"]) < 0.01
+        assert abs(py_g["delta"] - ts_g["delta"]) < 0.001
+        assert abs(py_g["gamma"] - ts_g["gamma"]) < 0.001
+        assert abs(py_g["theta"] - ts_g["theta"]) < 0.01
+        assert abs(py_g["vega"] - ts_g["vega"]) < 0.01
+
+    # 4. Zoom invariance: POP, EV, buffer, triggers, capital unchanged (0.00 delta)
+    bd, bn, bw = ts_res["bDefault"], ts_res["bNarrow"], ts_res["bWide"]
+    for key in ("pop", "ev", "rocEv", "bufferPct", "lowerTrigger", "upperTrigger", "capital", "estimatedBrokerBpr"):
+        assert bd[key] == bn[key] == bw[key], f"Zoom changed {key}: {bd[key]} vs {bn[key]} vs {bw[key]}"
+
+
+def test_quote_hygiene_mixed_mtm_provenance_live_only_and_cors(monkeypatch):
+    """
+    Phase 1 Acceptance 5:
+      - Quote hygiene rejects negative bid, zero ask, crossed quotes, and flags one_sided & stale.
+      - Mixed live/synthetic MTM returns data_source == "MIXED" with per-leg provenance.
+      - Strict live_only fails closed on both load_chain_with_fallback and fetch_live_or_synthetic_marks.
+      - CORS restricts to localhost origins and rejects arbitrary external origins.
+    """
+    import asyncio
+    from fastapi.testclient import TestClient
+    import backend.tastytrade_feed as tt_feed
+    from backend.main import app
+
+    def mk_contract(sym, bid, ask, age=1.0):
+        return OptionContract(
+            symbol=sym,
+            expiration="2026-12-25",
+            dte=12.0,
+            strike=700.0,
+            right="C",
+            bid=bid,
+            ask=ask,
+            mid=0.5 * (bid + ask),
+            iv=0.20,
+            delta=0.5,
+            gamma=0.02,
+            theta=-0.2,
+            vega=0.3,
+            quote_age_sec=age,
+            data_source="LIVE",
+        )
+
+    raw = [
+        mk_contract("GOOD", 2.00, 2.10, age=5.0),
+        mk_contract("ZERO_BID", 0.00, 0.10, age=5.0),
+        mk_contract("STALE", 1.50, 1.60, age=600.0),
+        mk_contract("NEG_BID", -0.10, 0.50, age=1.0),
+        mk_contract("ZERO_ASK", 0.00, 0.00, age=1.0),
+        mk_contract("CROSSED", 2.50, 2.20, age=1.0),
+    ]
+    valid_perm, stats_perm = validate_and_filter_quotes(
+        raw, QuoteHygieneConfig(reject_zero_bid=False, reject_stale=False, max_quote_age_sec=300.0)
+    )
+    assert [c.symbol for c in valid_perm] == ["GOOD", "ZERO_BID", "STALE"]
+    assert stats_perm["invalid_bid"] == 1
+    assert stats_perm["invalid_ask"] == 1
+    assert stats_perm["crossed"] == 1
+    assert stats_perm["one_sided_flagged"] == 1
+    assert stats_perm["stale_flagged"] == 1
+    assert valid_perm[1].one_sided is True and "one_sided" in valid_perm[1].quote_flags
+    assert "stale" in valid_perm[2].quote_flags
+
+    valid_strict, stats_strict = validate_and_filter_quotes(
+        raw, QuoteHygieneConfig(reject_zero_bid=True, reject_stale=True, max_quote_age_sec=300.0)
+    )
+    assert [c.symbol for c in valid_strict] == ["GOOD"]
+    assert stats_strict["zero_bid_rejected"] == 1
+    assert stats_strict["stale_rejected"] == 1
+
+    assert classify_data_source(["LIVE", "LIVE"]) == "LIVE"
+    assert classify_data_source(["SYNTHETIC", "SYNTHETIC"]) == "SYNTHETIC"
+    assert classify_data_source(["LIVE", "SYNTHETIC"]) == "MIXED"
+
+    # Monkeypatch partial live chain for fetch_live_or_synthetic_marks -> MIXED provenance
+    live_leg = mk_contract("SPY_2026-12-25_700C", 5.10, 5.20, age=1.0)
+    live_leg.quote_ts = "2026-12-13T10:00:00+00:00"
+    live_leg.underlying_ts = "2026-12-13T10:00:00+00:00"
+
+    async def fake_fetch_tt_chain(*args, **kwargs):
+        _, fake_curve, _ = generate_synthetic_chain("SPY", 704.0, 1.0, 30.0)
+        return 704.0, fake_curve, [live_leg]
+
+    monkeypatch.setattr(tt_feed, "HAS_TASTYTRADE", True)
+    monkeypatch.setattr(tt_feed, "fetch_tastytrade_chain", fake_fetch_tt_chain)
+    monkeypatch.setattr(tt_feed, "resolve_tt_credentials", lambda cs="", rt="": ("sec", "tok"))
+
+    specs = [
+        {"option_symbol": "SPY_2026-12-25_700C", "expiration": "2026-12-25", "strike": 700.0, "right": "C", "current_iv": 0.20},
+        {"option_symbol": "SPY_2026-12-25_750C", "expiration": "2026-12-25", "strike": 750.0, "right": "C", "current_iv": 0.18},
+    ]
+    spot_m, marks, agg_src = asyncio.run(
+        tt_feed.fetch_live_or_synthetic_marks("SPY", specs, 704.0, prefer_live=True)
+    )
+    assert spot_m == pytest.approx(704.0)
+    assert agg_src == "MIXED"
+    assert marks["SPY_2026-12-25_700C"]["data_source"] == "LIVE"
+    assert marks["SPY_2026-12-25_750C"]["data_source"] == "SYNTHETIC"
+
+    # Strict live_only must fail closed when any leg is missing
+    with pytest.raises(RuntimeError, match="live_only"):
+        asyncio.run(
+            tt_feed.fetch_live_or_synthetic_marks("SPY", specs, 704.0, prefer_live=True, live_only=True)
+        )
+
+    # Strict live_only on chain load must fail closed instead of falling back to synthetic
+    async def failing_tt_chain(*args, **kwargs):
+        raise RuntimeError("DXLink disconnected")
+
+    monkeypatch.setattr(tt_feed, "fetch_tastytrade_chain", failing_tt_chain)
+    with pytest.raises(RuntimeError, match="DXLink disconnected"):
+        asyncio.run(
+            tt_feed.load_chain_with_fallback("SPY", "tastytrade", 1.0, 30.0, live_only=True)
+        )
+
+    # API live_only=True fails closed with HTTP 400 and CORS restricts origins
+    client = TestClient(app)
+    resp_fail = client.post(
+        "/api/scan",
+        json={"symbol": "SPY", "source": "tastytrade", "live_only": True, "min_dte": 1.0, "max_dte": 30.0},
+    )
+    assert resp_fail.status_code == 400
+
+    cors_ok = client.options(
+        "/api/health",
+        headers={"Origin": "http://localhost:5173", "Access-Control-Request-Method": "GET"},
+    )
+    assert cors_ok.headers.get("access-control-allow-origin") == "http://localhost:5173"
+
+    cors_bad = client.options(
+        "/api/health",
+        headers={"Origin": "https://evil.example.com", "Access-Control-Request-Method": "GET"},
+    )
+    assert "access-control-allow-origin" not in cors_bad.headers
+
 
 
 

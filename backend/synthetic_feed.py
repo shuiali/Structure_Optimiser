@@ -21,10 +21,12 @@ from .pricing import (
     RISK_FREE_RATE,
     ForwardCurve,
     OptionContract,
+    QuoteHygieneConfig,
     black76_greeks_scalar,
     calibrate_chain_black76,
     compute_dte,
     market_anchor,
+    validate_and_filter_quotes,
 )
 
 DEFAULT_TICKER_SPOTS: Dict[str, float] = {
@@ -50,6 +52,7 @@ def generate_synthetic_chain(
     r: float = RISK_FREE_RATE,
     today_ref: Optional[date] = None,
     now_ref: Optional[datetime] = None,
+    hygiene_config: Optional[QuoteHygieneConfig] = None,
 ) -> Tuple[float, ForwardCurve, List[OptionContract]]:
     """
     Generates an arbitrage-free multi-expiration option chain calibrated via Black-76.
@@ -126,6 +129,7 @@ def generate_synthetic_chain(
     pv_div_at_t0 = div_amt * math.exp(-r * div_T) if div_amt > 0 else 0.0
 
     raw_contracts: List[OptionContract] = []
+    now_iso = datetime.now(timezone.utc).isoformat()
 
     for exp_date, dte in selected:
         exp_str = exp_date.isoformat()
@@ -192,10 +196,17 @@ def generate_synthetic_chain(
                         oi=oi,
                         volume=vol,
                         forward=F_true,
+                        quote_ts=now_iso,
+                        underlying_ts=now_iso,
+                        quote_age_sec=0.0,
+                        data_source="SYNTHETIC",
+                        one_sided=(bid == 0.0),
                     )
                 )
 
-    curve, calibrated = calibrate_chain_black76(spot, raw_contracts, r=r, today_ref=today_ref)
+    valid_contracts, hygiene_stats = validate_and_filter_quotes(raw_contracts, hygiene_config)
+    curve, calibrated = calibrate_chain_black76(spot, valid_contracts, r=r, today_ref=today_ref)
+    curve.quote_hygiene = hygiene_stats
     return spot, curve, calibrated
 
 
@@ -209,6 +220,7 @@ def reprice_contracts_synthetically(
     Fallback mark-to-market generator for saved paper positions when DXLink is offline.
     """
     marks: Dict[str, dict] = {}
+    now_iso = datetime.now(timezone.utc).isoformat()
     for spec in option_specs:
         opt_sym = spec["option_symbol"]
         exp_str = spec["expiration"]
@@ -232,6 +244,7 @@ def reprice_contracts_synthetically(
         bid = max(0.0, round(price - half_sp, 2))
         ask = max(bid + 0.01, round(price + half_sp, 2))
         mid = round(0.5 * (bid + ask), 2)
+        is_one_sided = bid == 0.0
         marks[opt_sym] = {
             "symbol": opt_sym,
             "bid": bid,
@@ -243,5 +256,11 @@ def reprice_contracts_synthetically(
             "theta": round(theta, 4),
             "vega": round(vega, 4),
             "dte": dte,
+            "data_source": "SYNTHETIC",
+            "quote_ts": now_iso,
+            "underlying_ts": now_iso,
+            "quote_age_sec": 0.0,
+            "one_sided": is_one_sided,
+            "quote_flags": ["one_sided"] if is_one_sided else [],
         }
     return marks

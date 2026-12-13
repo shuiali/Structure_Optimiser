@@ -596,8 +596,18 @@ def search_milp_structures(
             # Arbitrage-free neutral surface: spot_vol_beta = 0.0 inside the optimizer so the
             # solver cannot manufacture fake win rates by exploiting the spot-vol assumption.
             # Beta is applied only afterwards as a stress test in evaluate_candidate().
+            back_atm_iv = (
+                curve.by_exp[c.expiration].atm_iv
+                if (c.expiration in curve.by_exp and curve.by_exp[c.expiration].atm_iv > 0)
+                else None
+            )
             base_iv = forward_variance_conserved_iv(
-                c.iv, c.dte, front_pool.dte, front_atm_iv, eval_days
+                c.iv,
+                c.dte,
+                front_pool.dte,
+                front_atm_iv,
+                eval_days,
+                back_atm_iv=back_atm_iv,
             )
             sig_vec = np.full(K_scen, float(np.clip(base_iv, 0.03, 2.0)))
             is_c = np.full(K_scen, c.right == "C", dtype=bool)

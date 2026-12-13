@@ -30,6 +30,9 @@ export const TopCommandBar: React.FC = () => {
     isScanning,
     spot,
     sourceUsed,
+    dataSource,
+    liveOnly,
+    quoteHygiene,
     contractsLoaded,
     expirations,
     paperSummary,
@@ -113,12 +116,36 @@ export const TopCommandBar: React.FC = () => {
             >
               <span
                 className={`w-1.5 h-1.5 rounded-full ${
-                  sourceUsed === 'tastytrade' ? 'bg-emerald-400' : 'bg-amber-400'
+                  dataSource === 'LIVE'
+                    ? 'bg-emerald-400'
+                    : dataSource === 'MIXED'
+                      ? 'bg-amber-400'
+                      : 'bg-slate-400'
+                }`}
+                title={`Provenance: ${dataSource}${
+                  quoteHygiene && quoteHygiene.rejected_total > 0
+                    ? ` | Rejected quotes: ${quoteHygiene.rejected_total}`
+                    : ''
                 }`}
               />
               Live TT
             </button>
           </div>
+
+          {source === 'tastytrade' && (
+            <button
+              type="button"
+              onClick={() => setField('liveOnly', !liveOnly)}
+              title="Strict Live-Only mode: fail closed instead of falling back to synthetic quotes"
+              className={`h-7 px-2 rounded border text-[10px] font-medium cursor-pointer ${
+                liveOnly
+                  ? 'bg-rose-500/20 border-rose-500/40 text-rose-300'
+                  : 'bg-[#090d14] border-[#1e293b] text-[#94a3b8] hover:text-[#f8fafc]'
+              }`}
+            >
+              {liveOnly ? 'Strict Live' : 'Fallback OK'}
+            </button>
+          )}
 
           {source === 'synthetic' ? (
             <div className="flex items-center gap-1.5">

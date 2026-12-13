@@ -4,6 +4,7 @@ import {
   ActiveLeg,
   EvalParams,
   black76GreeksScalar,
+  effectiveDecayDays,
   forwardVarianceConservedIv,
   projectForward,
 } from '../math/black76';
@@ -58,7 +59,13 @@ export const LegBuilderDock: React.FC<Props> = ({ evalParams }) => {
       : 0.2);
 
   const computeLegLiveGreeks = (l: ActiveLeg) => {
-    const remDte = Math.max(l.dte - evalParams.daysForward, 0.0);
+    const effDaysFwd = effectiveDecayDays(
+      evalParams.daysForward,
+      l.dte,
+      evalParams.tradingHoursOnly,
+      evalParams.timeAnchorIso
+    );
+    const remDte = Math.max(l.dte - effDaysFwd, 0.0);
     const { F, dF_dS, carryRate, r } = projectForward(
       evalParams.curve,
       l.expiration,
@@ -69,13 +76,18 @@ export const LegBuilderDock: React.FC<Props> = ({ evalParams }) => {
     const legIvDec = l.currentIvPct / 100.0;
     let effSigma = legIvDec;
     if (!l.ivLocked) {
-      const baseIv = forwardVarianceConservedIv(
-        legIvDec,
-        l.dte,
-        minDte,
-        frontAtmIv,
-        evalParams.daysForward
-      );
+      const backAtmIv = evalParams.curve?.expirations?.[l.expiration]?.atm_iv ?? null;
+      const baseIv =
+        evalParams.pricingMode === 'optionstrat'
+          ? legIvDec
+          : forwardVarianceConservedIv(
+              legIvDec,
+              l.dte,
+              minDte,
+              frontAtmIv,
+              effDaysFwd,
+              backAtmIv
+            );
       const tiltWeight = multiExp ? 1.0 - 2.0 * ((l.dte - minDte) / dteSpan) : 0.0;
       effSigma = Math.min(
         2.5,
@@ -336,7 +348,7 @@ export const LegBuilderDock: React.FC<Props> = ({ evalParams }) => {
                           min={Math.max(4, Math.floor(leg.baseIvPct - 20))}
                           max={Math.min(180, Math.ceil(leg.baseIvPct + 30))}
                           step={0.1}
-                          value={leg.currentIvPct}
+                          value={Number(leg.currentIvPct.toFixed(2))}
                           onChange={(e) =>
                             updateLeg(leg.uid, { currentIvPct: Number(e.target.value) })
                           }
@@ -348,7 +360,7 @@ export const LegBuilderDock: React.FC<Props> = ({ evalParams }) => {
                           step={0.1}
                           min={1}
                           max={250}
-                          value={leg.currentIvPct}
+                          value={Number(leg.currentIvPct.toFixed(2))}
                           onChange={(e) =>
                             updateLeg(leg.uid, {
                               currentIvPct: Math.max(1, Number(e.target.value)),

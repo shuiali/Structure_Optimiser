@@ -24,7 +24,14 @@ from .optimizers import (
     search_triple_expiration,
 )
 from .paper_db import PaperTradeDB
-from .pricing import ForwardCurve, OptionContract, default_spot_vol_beta, market_anchor
+from .pricing import (
+    ForwardCurve,
+    OptionContract,
+    QuoteHygieneConfig,
+    classify_data_source,
+    default_spot_vol_beta,
+    market_anchor,
+)
 from .tastytrade_feed import (
     HAS_TASTYTRADE,
     fetch_live_or_synthetic_marks,
@@ -44,10 +51,29 @@ if load_dotenv is not None and ENV_PATH.exists():
 
 FRONTEND_DIST = ROOT_DIR / "frontend" / "dist"
 
+DEFAULT_CORS_ORIGINS = [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:8000",
+    "http://127.0.0.1:8000",
+    "http://localhost:4173",
+    "http://127.0.0.1:4173",
+]
+
+
+def _resolve_cors_origins() -> List[str]:
+    raw = os.environ.get("CORS_ORIGINS", "").strip()
+    if raw:
+        origins = [o.strip() for o in raw.split(",") if o.strip()]
+        if origins:
+            return origins
+    return list(DEFAULT_CORS_ORIGINS)
+
+
 app = FastAPI(title="Option Architect v2.0", version="2.0.0")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_resolve_cors_origins(),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -85,6 +111,10 @@ class ScanRequest(BaseModel):
     mode: str = "all"  # "all" | "custom_3leg" | "triple_exp" | "flyagonal" | "milp"
     balance_wvega: bool = True
     allow_fallback: bool = True
+    live_only: bool = False
+    reject_zero_bid: bool = False
+    reject_stale: bool = False
+    max_quote_age_sec: float = 300.0
 
 
 class CreatePaperPositionRequest(BaseModel):
@@ -105,6 +135,7 @@ class CreatePaperPositionRequest(BaseModel):
 
 class MarkToMarketRequest(BaseModel):
     prefer_live: bool = True
+    live_only: bool = False
     synthetic_spot: float = 0.0
     client_secret: str = ""
     refresh_token: str = ""
@@ -129,6 +160,7 @@ class RefreshActiveLegsRequest(BaseModel):
     symbol: str
     spot: float = 0.0
     prefer_live: bool = True
+    live_only: bool = False
     client_secret: str = ""
     refresh_token: str = ""
     legs: List[dict]
@@ -160,6 +192,13 @@ async def api_scan(req: ScanRequest) -> dict:
     min_dte = max(0.0, float(req.min_dte))
     max_dte = max(min_dte + 1.0, float(req.max_dte))
 
+    hygiene_cfg = QuoteHygieneConfig(
+        reject_zero_bid=req.reject_zero_bid,
+        max_quote_age_sec=req.max_quote_age_sec,
+        reject_stale=req.reject_stale,
+        min_ask=0.02 if req.source == "tastytrade" else 0.0,
+    )
+
     try:
         spot, curve, contracts, effective_source, fallback_warn = await load_chain_with_fallback(
             symbol=sym,
@@ -171,7 +210,9 @@ async def api_scan(req: ScanRequest) -> dict:
             dividend_amount=req.dividend_amount,
             client_secret=req.client_secret,
             refresh_token=req.refresh_token,
-            allow_fallback=req.allow_fallback,
+            allow_fallback=False if req.live_only else req.allow_fallback,
+            live_only=req.live_only,
+            hygiene_config=hygiene_cfg,
         )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -240,10 +281,13 @@ async def api_scan(req: ScanRequest) -> dict:
         )
 
     clean_ranked = [{k: v for k, v in r.items() if k != "_raw_legs"} for r in ranked]
+    data_source = classify_data_source([c.data_source for c in contracts])
     return {
         "symbol": sym,
         "spot": round(spot, 2),
         "source_used": effective_source,
+        "data_source": data_source,
+        "quote_hygiene": curve.quote_hygiene,
         "fallback_warning": fallback_warn,
         "spot_vol_beta": beta,
         "spot_vol_beta_default": default_spot_vol_beta(sym),
@@ -259,15 +303,26 @@ async def api_scan(req: ScanRequest) -> dict:
 @app.post("/api/marks/refresh")
 async def api_refresh_active_legs(req: RefreshActiveLegsRequest) -> dict:
     fallback_spot = req.spot if req.spot > 0 else float(STATE.get("spot") or 704.0)
-    spot, marks, src = await fetch_live_or_synthetic_marks(
-        symbol=req.symbol,
-        option_specs=req.legs,
-        fallback_spot=fallback_spot,
-        prefer_live=req.prefer_live,
-        client_secret=req.client_secret,
-        refresh_token=req.refresh_token,
-    )
-    return {"symbol": req.symbol.upper(), "spot": round(spot, 2), "source_used": src, "marks": marks}
+    try:
+        spot, marks, src = await fetch_live_or_synthetic_marks(
+            symbol=req.symbol,
+            option_specs=req.legs,
+            fallback_spot=fallback_spot,
+            prefer_live=req.prefer_live,
+            client_secret=req.client_secret,
+            refresh_token=req.refresh_token,
+            live_only=req.live_only,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return {
+        "symbol": req.symbol.upper(),
+        "spot": round(spot, 2),
+        "source_used": src,
+        "data_source": src,
+        "leg_provenance": {k: v.get("data_source", src) for k, v in marks.items()},
+        "marks": marks,
+    }
 
 
 # =============================================================================
@@ -304,16 +359,22 @@ async def api_mtm_paper_position(pos_id: int, req: MarkToMarketRequest) -> dict:
 
     open_legs = [l for l in pos["legs"] if l["status"] == "OPEN"]
     fallback_spot = req.synthetic_spot if req.synthetic_spot > 0 else float(pos["current_spot"])
-    spot, marks, src = await fetch_live_or_synthetic_marks(
-        symbol=pos["symbol"],
-        option_specs=open_legs,
-        fallback_spot=fallback_spot,
-        prefer_live=req.prefer_live,
-        client_secret=req.client_secret,
-        refresh_token=req.refresh_token,
-    )
+    try:
+        spot, marks, src = await fetch_live_or_synthetic_marks(
+            symbol=pos["symbol"],
+            option_specs=open_legs,
+            fallback_spot=fallback_spot,
+            prefer_live=req.prefer_live,
+            client_secret=req.client_secret,
+            refresh_token=req.refresh_token,
+            live_only=req.live_only,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     updated = PAPER_DB.mark_to_market(pos_id, spot, marks, record_snapshot=True)
     updated["mtm_source"] = src
+    updated["data_source"] = src
+    updated["leg_provenance"] = {k: v.get("data_source", src) for k, v in marks.items()}
     return updated
 
 
@@ -333,14 +394,18 @@ async def api_mtm_all_positions(req: MarkToMarketRequest) -> dict:
             if req.synthetic_spot > 0
             else float(pos_list[0]["current_spot"])
         )
-        spot, marks, _ = await fetch_live_or_synthetic_marks(
-            symbol=sym,
-            option_specs=specs,
-            fallback_spot=fallback_spot,
-            prefer_live=req.prefer_live,
-            client_secret=req.client_secret,
-            refresh_token=req.refresh_token,
-        )
+        try:
+            spot, marks, _ = await fetch_live_or_synthetic_marks(
+                symbol=sym,
+                option_specs=specs,
+                fallback_spot=fallback_spot,
+                prefer_live=req.prefer_live,
+                client_secret=req.client_secret,
+                refresh_token=req.refresh_token,
+                live_only=req.live_only,
+            )
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         for p in pos_list:
             PAPER_DB.mark_to_market(p["id"], spot, marks, record_snapshot=True)
 

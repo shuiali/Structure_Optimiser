@@ -41,6 +41,8 @@ export const TimeAndVolControls: React.FC<Props> = ({ frontDte }) => {
     timeAnchor,
     minutesForward,
     isPlayingTimeLapse,
+    tradingHoursOnly,
+    pricingMode,
     globalIvOffsetPct,
     spotVolBeta,
     termTiltPct,
@@ -134,6 +136,25 @@ export const TimeAndVolControls: React.FC<Props> = ({ frontDte }) => {
         <span className="text-[10px] font-mono text-[#94a3b8] shrink-0 hidden sm:inline">
           Exp {frontDte.toFixed(frontDte < 2 ? 2 : 1)}d
         </span>
+
+        <button
+          type="button"
+          onClick={() => setField('tradingHoursOnly', !tradingHoursOnly)}
+          title="Weight regular session minutes (09:30-16:00 ET) at 1.0x vs overnight/weekend at 0.35x, normalized to expiry"
+          className={`px-2 py-0.5 rounded border text-[10px] font-medium cursor-pointer shrink-0 ${
+            tradingHoursOnly
+              ? 'bg-cyan-500/20 border-cyan-500/40 text-cyan-300'
+              : 'bg-[#090d14] border-[#1e293b] text-[#94a3b8] hover:text-[#f8fafc]'
+          }`}
+        >
+          Trading Hrs
+        </button>
+
+        {pricingMode === 'optionstrat' && (
+          <span className="px-1.5 py-0.5 rounded bg-purple-500/20 border border-purple-500/40 text-purple-300 text-[10px] font-mono shrink-0">
+            OptionStrat (Mid / β=0)
+          </span>
+        )}
       </div>
 
       {/* Row 2: Volatility Controls (Global IV Offset, Spot-Vol Beta, Term-Structure Tilt) */}

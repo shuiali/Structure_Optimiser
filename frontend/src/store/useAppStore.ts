@@ -2,6 +2,8 @@ import { create } from 'zustand';
 import {
   ActiveLeg,
   ChainContract,
+  ChartPricingMode,
+  DataSourceTag,
   ForwardCurveData,
   TruthAuditResult,
   defaultSpotVolBeta,
@@ -33,8 +35,18 @@ export interface DiscoveredCandidate {
     oi: number;
     volume: number;
     forward: number;
+    quote_ts?: string | null;
+    underlying_ts?: string | null;
+    quote_age_sec?: number | null;
+    data_source?: DataSourceTag;
+    one_sided?: boolean;
+    quote_flags?: string[];
   }[];
   capital: number;
+  estimated_broker_bpr?: number;
+  modelled_worst_loss?: number;
+  stress_loss_12pct_crush?: number;
+  data_source?: DataSourceTag;
   net_debit: number;
   pop: number;
   ev: number;
@@ -182,6 +194,9 @@ export interface AppState {
   scanError: string | null;
   fallbackWarning: string | null;
   sourceUsed: string;
+  dataSource: DataSourceTag;
+  liveOnly: boolean;
+  quoteHygiene: Record<string, number> | null;
   spot: number;
   timeAnchor: string | null;
   contractsLoaded: number;
@@ -206,6 +221,8 @@ export interface AppState {
 
   // Chart visibility & mode
   chartMode: ChartSubMode;
+  pricingMode: ChartPricingMode;
+  applyBetaAtExpiry: boolean;
   showT0Curve: boolean;
   showExpiryCurve: boolean;
   showConstIvGhost: boolean;
@@ -261,6 +278,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   scanError: null,
   fallbackWarning: null,
   sourceUsed: 'synthetic',
+  dataSource: 'SYNTHETIC',
+  liveOnly: false,
+  quoteHygiene: null,
   spot: 704,
   timeAnchor: null,
   contractsLoaded: 0,
@@ -283,6 +303,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   useRealisticSlippage: true,
 
   chartMode: 'pnl_dollar',
+  pricingMode: 'realistic',
+  applyBetaAtExpiry: false,
   showT0Curve: true,
   showExpiryCurve: true,
   showConstIvGhost: false,
@@ -334,7 +356,8 @@ export const useAppStore = create<AppState>((set, get) => ({
           spot_vol_beta: s.betaUserOverridden ? s.spotVolBeta : null,
           mode: s.mode,
           balance_wvega: true,
-          allow_fallback: true,
+          allow_fallback: !s.liveOnly,
+          live_only: s.liveOnly,
         }),
       });
       const data = await resp.json();
@@ -351,6 +374,8 @@ export const useAppStore = create<AppState>((set, get) => ({
             ? s.spotVolBeta
             : (data.spot_vol_beta ?? defaultSpotVolBeta(data.symbol)),
         sourceUsed: data.source_used,
+        dataSource: data.data_source || (data.source_used === 'tastytrade' ? 'LIVE' : 'SYNTHETIC'),
+        quoteHygiene: data.quote_hygiene || null,
         fallbackWarning: data.fallback_warning || null,
         contractsLoaded: data.contracts_loaded,
         expirations: data.expirations || [],
@@ -389,11 +414,17 @@ export const useAppStore = create<AppState>((set, get) => ({
       ask: l.ask,
       mid: l.mid,
       entryPrice: l.entry_price ?? l.mid,
-      baseIvPct: Number(l.iv.toFixed(2)),
-      currentIvPct: Number(l.iv.toFixed(2)),
+      baseIvPct: Number(l.iv.toFixed(4)),
+      currentIvPct: Number(l.iv.toFixed(4)),
       ivLocked: false,
       oi: l.oi ?? 500,
       volume: l.volume ?? 150,
+      quote_ts: l.quote_ts ?? null,
+      underlying_ts: l.underlying_ts ?? null,
+      quote_age_sec: l.quote_age_sec ?? null,
+      data_source: l.data_source,
+      one_sided: l.one_sided ?? false,
+      quote_flags: l.quote_flags ?? [],
     }));
 
     const frontDte = Math.min(...mappedLegs.map((l) => l.dte));
@@ -546,6 +577,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           symbol: s.symbol,
           spot: s.spot,
           prefer_live: s.source === 'tastytrade',
+          live_only: s.liveOnly,
           client_secret: s.clientSecret,
           refresh_token: s.refreshToken,
           legs: s.activeLegs.map((l) => ({
@@ -557,10 +589,19 @@ export const useAppStore = create<AppState>((set, get) => ({
           })),
         }),
       });
-      if (!resp.ok) return;
       const data = await resp.json();
+      if (!resp.ok) {
+        set({ scanError: data.detail || 'Failed to refresh leg marks' });
+        return;
+      }
+      const nextDs: DataSourceTag = data.data_source || 'SYNTHETIC';
       set((state) => ({
         spot: data.spot ?? state.spot,
+        dataSource: nextDs,
+        fallbackWarning:
+          nextDs === 'MIXED'
+            ? 'Mixed quote provenance: some active legs updated from LIVE DXLink and missing legs filled SYNTHETICally.'
+            : state.fallbackWarning,
         activeLegs: state.activeLegs.map((l) => {
           const m = data.marks?.[l.symbol];
           if (!m) return l;
@@ -572,6 +613,12 @@ export const useAppStore = create<AppState>((set, get) => ({
             mid: m.mid ?? l.mid,
             baseIvPct: ivPct,
             currentIvPct: l.ivLocked ? l.currentIvPct : ivPct,
+            data_source: m.data_source ?? l.data_source,
+            quote_ts: m.quote_ts ?? l.quote_ts,
+            underlying_ts: m.underlying_ts ?? l.underlying_ts,
+            quote_age_sec: m.quote_age_sec ?? l.quote_age_sec,
+            one_sided: m.one_sided ?? l.one_sided,
+            quote_flags: m.quote_flags ?? l.quote_flags,
           };
         }),
       }));

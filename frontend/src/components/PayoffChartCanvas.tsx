@@ -5,6 +5,7 @@ import {
   CurveBundle,
   EvalParams,
   PointGreeks,
+  evaluateOptionStratReference,
   evaluatePositionAtPoint,
   normPdf,
 } from '../math/black76';
@@ -37,6 +38,8 @@ export const PayoffChartCanvas: React.FC<Props> = ({
 }) => {
   const {
     chartMode,
+    pricingMode,
+    applyBetaAtExpiry,
     showT0Curve,
     showExpiryCurve,
     showConstIvGhost,
@@ -527,8 +530,14 @@ export const PayoffChartCanvas: React.FC<Props> = ({
     const pt = evaluatePositionAtPoint(legs, hoveredPrice, clampedDays, evalParams);
     pt.pnlPct = (pt.pnl / Math.max(bundle.capital, 50.0)) * 100.0;
     const t0 = evaluatePositionAtPoint(legs, hoveredPrice, 0.0, evalParams);
-    const exp = evaluatePositionAtPoint(legs, hoveredPrice, frontDte, evalParams);
-    const ghost = evaluatePositionAtPoint(legs, hoveredPrice, clampedDays, evalParams, 0.0);
+    const exp = evaluatePositionAtPoint(
+      legs,
+      hoveredPrice,
+      frontDte,
+      evalParams,
+      evalParams.applyBetaAtExpiry ? undefined : 0.0
+    );
+    const ghost = evaluateOptionStratReference(legs, hoveredPrice, clampedDays, evalParams);
 
     setHoverInfo({
       xPx: e.clientX - rect.left,
@@ -612,11 +621,41 @@ export const PayoffChartCanvas: React.FC<Props> = ({
           ))}
         </div>
 
-        {/* Curve Toggles & Quick Zoom Presets */}
+        {/* Curve Toggles, Pricing Mode & Quick Zoom Presets */}
         {chartMode !== 'heatmap' && (
           <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
             {(chartMode === 'pnl_dollar' || chartMode === 'pnl_roc') && (
               <>
+                <div
+                  role="group"
+                  aria-label="Chart pricing mode"
+                  className="inline-flex items-center bg-[#090d14] border border-[#1e293b] rounded p-0.5"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setField('pricingMode', 'realistic')}
+                    title="Realistic (Spot-Vol / Slippage)"
+                    className={`px-1.5 py-0.5 rounded font-medium cursor-pointer ${
+                      pricingMode === 'realistic'
+                        ? 'bg-emerald-500/20 text-emerald-300'
+                        : 'text-[#94a3b8] hover:text-[#f8fafc]'
+                    }`}
+                  >
+                    Realistic
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setField('pricingMode', 'optionstrat')}
+                    title="OptionStrat (Mid / Const-IV)"
+                    className={`px-1.5 py-0.5 rounded font-medium cursor-pointer ${
+                      pricingMode === 'optionstrat'
+                        ? 'bg-purple-500/25 text-purple-300'
+                        : 'text-[#94a3b8] hover:text-[#f8fafc]'
+                    }`}
+                  >
+                    OptionStrat
+                  </button>
+                </div>
                 <button
                   type="button"
                   onClick={() => setField('showT0Curve', !showT0Curve)}
@@ -643,8 +682,20 @@ export const PayoffChartCanvas: React.FC<Props> = ({
                 </button>
                 <button
                   type="button"
+                  onClick={() => setField('applyBetaAtExpiry', !applyBetaAtExpiry)}
+                  title="Apply Spot-Vol β to Front Expiry tent (default off to match OptionStrat expiration tent)"
+                  className={`px-1.5 py-0.5 rounded border cursor-pointer font-mono ${
+                    applyBetaAtExpiry
+                      ? 'border-amber-500/40 bg-amber-500/15 text-amber-300'
+                      : 'border-[#1e293b] text-[#94a3b8] hover:text-[#f8fafc]'
+                  }`}
+                >
+                  Exp β
+                </button>
+                <button
+                  type="button"
                   onClick={() => setField('showConstIvGhost', !showConstIvGhost)}
-                  title="Compare realistic Spot-Vol curve against constant-IV OptionStrat assumption (β = 0)"
+                  title="Pure OptionStrat Reference (Mid fills, β = 0, no forward-variance scaling, zero slippage)"
                   className={`px-1.5 py-0.5 rounded border flex items-center gap-1 cursor-pointer ${
                     showConstIvGhost
                       ? 'border-purple-500/50 bg-purple-500/15 text-purple-300'
@@ -652,7 +703,7 @@ export const PayoffChartCanvas: React.FC<Props> = ({
                   }`}
                 >
                   <Eye className="w-3 h-3" aria-hidden="true" />
-                  <span>Const-IV Ghost</span>
+                  <span>OptionStrat Ghost</span>
                 </button>
                 <div className="h-3.5 w-px bg-[#1e293b]" />
               </>
