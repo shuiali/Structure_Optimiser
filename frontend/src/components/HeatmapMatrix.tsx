@@ -5,7 +5,7 @@ interface Props {
   legs: ActiveLeg[];
   evalParams: EvalParams;
   frontDte: number;
-  capital: number;
+  capital: number | null;
   sd1Move: number;
 }
 
@@ -50,7 +50,7 @@ export const HeatmapMatrix: React.FC<Props> = ({
       });
     }
 
-    const priceRows: { price: number; pctMove: number; cells: { pnl: number; roc: number }[] }[] = [];
+    const priceRows: { price: number; pctMove: number; cells: { pnl: number; roc: number | null }[] }[] = [];
     let maxAbsPnl = 10.0;
 
     // Top row = highest price, center row = spot, bottom row = lowest price
@@ -58,11 +58,11 @@ export const HeatmapMatrix: React.FC<Props> = ({
       const frac = 1 - (2 * r) / (rows - 1); // +1 down to -1
       const p = spot + frac * halfSpan;
       const pctMove = ((p - spot) / spot) * 100.0;
-      const cells: { pnl: number; roc: number }[] = [];
+      const cells: { pnl: number; roc: number | null }[] = [];
       for (const ts of timeSteps) {
-        const overrideBeta = ts.isExpiry && !evalParams.applyBetaAtExpiry ? 0.0 : undefined;
-        const pt = evaluatePositionAtPoint(legs, p, ts.days, evalParams, overrideBeta);
-        const roc = (pt.pnl / Math.max(capital, 50.0)) * 100.0;
+        const pt = evaluatePositionAtPoint(legs, p, ts.days, evalParams);
+        const roc =
+          capital !== null && capital > 0 ? (pt.pnl / Math.max(capital, 50.0)) * 100.0 : null;
         if (Math.abs(pt.pnl) > maxAbsPnl) maxAbsPnl = Math.abs(pt.pnl);
         cells.push({ pnl: pt.pnl, roc });
       }
@@ -145,7 +145,9 @@ export const HeatmapMatrix: React.FC<Props> = ({
                       className={`py-1 px-1.5 text-right ${txtColor}`}
                     >
                       {showPct
-                        ? `${cell.roc >= 0 ? '+' : ''}${cell.roc.toFixed(1)}%`
+                        ? cell.roc !== null
+                          ? `${cell.roc >= 0 ? '+' : ''}${cell.roc.toFixed(1)}%`
+                          : 'N/A'
                         : `${cell.pnl >= 0 ? '+' : '-'}$${Math.abs(cell.pnl).toFixed(0)}`}
                     </td>
                   );

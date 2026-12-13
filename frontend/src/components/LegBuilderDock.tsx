@@ -75,19 +75,16 @@ export const LegBuilderDock: React.FC<Props> = ({ evalParams }) => {
     );
     const legIvDec = l.currentIvPct / 100.0;
     let effSigma = legIvDec;
-    if (!l.ivLocked) {
+    if (!l.ivLocked && evalParams.pricingMode !== 'optionstrat') {
       const backAtmIv = evalParams.curve?.expirations?.[l.expiration]?.atm_iv ?? null;
-      const baseIv =
-        evalParams.pricingMode === 'optionstrat'
-          ? legIvDec
-          : forwardVarianceConservedIv(
-              legIvDec,
-              l.dte,
-              minDte,
-              frontAtmIv,
-              effDaysFwd,
-              backAtmIv
-            );
+      const baseIv = forwardVarianceConservedIv(
+        legIvDec,
+        l.dte,
+        minDte,
+        frontAtmIv,
+        effDaysFwd,
+        backAtmIv
+      );
       const tiltWeight = multiExp ? 1.0 - 2.0 * ((l.dte - minDte) / dteSpan) : 0.0;
       effSigma = Math.min(
         2.5,

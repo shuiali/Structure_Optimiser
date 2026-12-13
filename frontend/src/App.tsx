@@ -265,12 +265,22 @@ export const App: React.FC = () => {
                   </span>
 
                   <span
-                    title={`Broker BPR: $${bundle.estimatedBrokerBpr.toFixed(0)} | Worst Loss: $${bundle.modelledWorstLoss.toFixed(0)} | -12% Crush Stress: $${bundle.stressLoss12PctCrush.toFixed(0)} | Net Debit: $${bundle.netDebit.toFixed(0)}`}
+                    title={
+                      bundle.isDefinedRisk && bundle.capital !== null
+                        ? `Broker BPR: $${(bundle.estimatedBrokerBpr ?? 0).toFixed(0)} | Pathwise Max Loss: $${(bundle.theoreticalMaxLoss ?? bundle.capital).toFixed(0)} | Worst Loss: $${(bundle.modelledWorstLoss ?? 0).toFixed(0)} | -12% Crush Stress: $${(bundle.stressLoss12PctCrush ?? 0).toFixed(0)} | Net Debit: $${bundle.netDebit.toFixed(0)}`
+                        : 'Undefined / Unbounded Risk: finite capital and ROC are suppressed'
+                    }
                   >
                     <span className="text-[#94a3b8] font-sans mr-1">BPR:</span>
-                    <span className="text-amber-300 font-semibold">
-                      ${bundle.capital.toFixed(0)}
-                    </span>
+                    {bundle.isDefinedRisk && bundle.capital !== null ? (
+                      <span className="text-amber-300 font-semibold">
+                        ${bundle.capital.toFixed(0)}
+                      </span>
+                    ) : (
+                      <span className="px-1.5 py-[1px] rounded bg-rose-500/20 border border-rose-500/40 text-rose-300 font-semibold text-[10px]">
+                        Undefined Risk
+                      </span>
+                    )}
                   </span>
 
                   <span title="Modelled POP under configured RV/IV return distribution (not verified historical win rate)">
@@ -293,9 +303,10 @@ export const App: React.FC = () => {
                         bundle.physicalEv >= 0 ? 'text-emerald-400' : 'text-rose-400'
                       }`}
                     >
-                      {bundle.physicalEv >= 0 ? '+' : '-'}${Math.abs(bundle.physicalEv).toFixed(0)} (
-                      {bundle.rocEv >= 0 ? '+' : ''}
-                      {bundle.rocEv.toFixed(1)}%)
+                      {bundle.physicalEv >= 0 ? '+' : '-'}${Math.abs(bundle.physicalEv).toFixed(0)}
+                      {bundle.rocEv !== null
+                        ? ` (${bundle.rocEv >= 0 ? '+' : ''}${bundle.rocEv.toFixed(1)}%)`
+                        : ' (ROC N/A)'}
                     </span>
                   </span>
 

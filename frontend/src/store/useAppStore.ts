@@ -108,8 +108,10 @@ export interface DiscoveredCandidate {
   pnl_atm: number;
   pnl_dn1: number;
   pnl_up1: number;
-  lower_be: number;
-  upper_be: number;
+  lower_be: number | null;
+  upper_be: number | null;
+  lower_search_bound?: number | null;
+  upper_search_bound?: number | null;
   buffer_pct: number;
   downside_buffer_pct?: number;
   upside_buffer_pct?: number;

@@ -135,15 +135,12 @@ export const PayoffChartCanvas: React.FC<Props> = ({
     if (!hoverCursor || activeLegs.length === 0) return null;
     const clampedDays = Math.min(Math.max(evalParams.daysForward, 0), frontDte);
     const pt = evaluatePositionAtPoint(activeLegs, hoverCursor.price, clampedDays, evalParams);
-    pt.pnlPct = (pt.pnl / Math.max(bundle.capital, 50.0)) * 100.0;
+    pt.pnlPct =
+      bundle.capital !== null && bundle.capital > 0
+        ? (pt.pnl / Math.max(bundle.capital, 50.0)) * 100.0
+        : null;
     const t0 = evaluatePositionAtPoint(activeLegs, hoverCursor.price, 0.0, evalParams);
-    const exp = evaluatePositionAtPoint(
-      activeLegs,
-      hoverCursor.price,
-      frontDte,
-      evalParams,
-      evalParams.applyBetaAtExpiry ? undefined : 0.0
-    );
+    const exp = evaluatePositionAtPoint(activeLegs, hoverCursor.price, frontDte, evalParams);
     const ghost = evaluateOptionStratReference(activeLegs, hoverCursor.price, clampedDays, evalParams);
     return {
       xPx: hoverCursor.xPx,
@@ -237,7 +234,8 @@ export const PayoffChartCanvas: React.FC<Props> = ({
 
     const minX = prices[0];
     const maxX = prices[prices.length - 1];
-    const cap = Math.max(bundle.capital, 50);
+    const hasFiniteCap = bundle.capital !== null && bundle.capital > 0;
+    const cap = hasFiniteCap ? Math.max(bundle.capital as number, 50) : null;
     const spot = evalParams.spot;
     const sd1 = Math.max(bundle.sd1Move, spot * 0.005);
     const isPnlMode = chartMode === 'pnl_dollar' || chartMode === 'pnl_roc';
@@ -261,7 +259,7 @@ export const PayoffChartCanvas: React.FC<Props> = ({
     const useCore = isPnlMode && yFocusCore && coreHi > coreLo + 0.5;
     pushRange(activeSeries.y, 1.0, useCore);
     if (isPnlMode) {
-      const s = chartMode === 'pnl_roc' ? 100.0 / cap : 1.0;
+      const s = chartMode === 'pnl_roc' ? (cap !== null ? 100.0 / cap : Number.NaN) : 1.0;
       if (showT0Curve) pushRange(bundle.t0Pnl, s, useCore);
       if (showExpiryCurve) pushRange(bundle.expiryPnl, s, useCore);
       if (showConstIvGhost) pushRange(bundle.constIvGhostPnl, s, useCore);
@@ -516,7 +514,7 @@ export const PayoffChartCanvas: React.FC<Props> = ({
     };
 
     if (isPnlMode) {
-      const s = chartMode === 'pnl_roc' ? 100.0 / cap : 1.0;
+      const s = chartMode === 'pnl_roc' ? (cap !== null ? 100.0 / cap : Number.NaN) : 1.0;
       if (showExpiryCurve) {
         drawLine(bundle.expiryPnl, s, '#94a3b8', 1.4, [5, 4]);
       }
@@ -690,7 +688,7 @@ export const PayoffChartCanvas: React.FC<Props> = ({
     if (hoverInfo) {
       const hx = xToPx(hoverInfo.price);
       let hoverVal = hoverInfo.point.pnl;
-      if (chartMode === 'pnl_roc') hoverVal = (hoverInfo.point.pnl / cap) * 100.0;
+      if (chartMode === 'pnl_roc') hoverVal = cap !== null ? (hoverInfo.point.pnl / cap) * 100.0 : 0.0;
       else if (chartMode === 'delta') hoverVal = hoverInfo.point.delta;
       else if (chartMode === 'gamma') hoverVal = hoverInfo.point.gamma;
       else if (chartMode === 'theta') hoverVal = hoverInfo.point.theta;
@@ -1084,8 +1082,11 @@ export const PayoffChartCanvas: React.FC<Props> = ({
                   }`}
                 >
                   {hoverInfo.point.pnl >= 0 ? '+' : '-'}$
-                  {Math.abs(hoverInfo.point.pnl).toFixed(2)} ({hoverInfo.point.pnlPct >= 0 ? '+' : ''}
-                  {hoverInfo.point.pnlPct.toFixed(1)}%)
+                  {Math.abs(hoverInfo.point.pnl).toFixed(2)} (
+                  {hoverInfo.point.pnlPct !== null
+                    ? `${hoverInfo.point.pnlPct >= 0 ? '+' : ''}${hoverInfo.point.pnlPct.toFixed(1)}%`
+                    : 'ROC N/A'}
+                  )
                 </span>
 
                 <span className="text-cyan-400 font-sans">T+0 Now:</span>

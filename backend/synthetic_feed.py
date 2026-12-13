@@ -41,6 +41,27 @@ DEFAULT_TICKER_SPOTS: Dict[str, float] = {
 }
 
 
+def default_synthetic_dividend(
+    symbol: str,
+    spot: float,
+    max_dte: float,
+    dividend_amount: Optional[float] = None,
+) -> float:
+    """Shared default quarterly discrete dividend schedule for synthetic chains & synthetic MTM."""
+    sym = (symbol or "SPY").strip().upper()
+    if dividend_amount is not None:
+        return max(0.0, float(dividend_amount))
+    if sym in ("SPX", "TSLA", "AMZN"):
+        return 0.0
+    if sym == "SPY":
+        return 1.75 if max_dte >= 14.0 else 0.0
+    if sym == "QQQ":
+        return 0.75 if max_dte >= 14.0 else 0.0
+    if sym == "IWM":
+        return 0.65 if max_dte >= 14.0 else 0.0
+    return round(spot * 0.0025, 2) if max_dte >= 14.0 else 0.0
+
+
 def generate_synthetic_chain(
     symbol: str = "SPY",
     spot: float = 704.0,
@@ -73,19 +94,7 @@ def generate_synthetic_chain(
     today_ref = anchor.date()
 
     # Default realistic quarterly dividend on dividend-paying ETFs/stocks unless explicitly overridden
-    if dividend_amount is None:
-        if sym in ("SPX", "TSLA", "AMZN"):
-            div_amt = 0.0
-        elif sym == "SPY":
-            div_amt = 1.75 if max_dte >= 14.0 else 0.0
-        elif sym == "QQQ":
-            div_amt = 0.75 if max_dte >= 14.0 else 0.0
-        elif sym == "IWM":
-            div_amt = 0.65 if max_dte >= 14.0 else 0.0
-        else:
-            div_amt = round(spot * 0.0025, 2) if max_dte >= 14.0 else 0.0
-    else:
-        div_amt = max(0.0, float(dividend_amount))
+    div_amt = default_synthetic_dividend(sym, spot, max_dte, dividend_amount=dividend_amount)
 
     # Weekday expirations at calendar offsets from the anchor session date
     offsets = [0, 1, 4, 5, 7, 10, 14, 18, 21, 28, 35, 42, 49, 56, 63, 77, 91, 120]
@@ -215,35 +224,109 @@ def reprice_contracts_synthetically(
     spot: float,
     option_specs: List[dict],
     r: float = RISK_FREE_RATE,
+    curve: Optional[ForwardCurve] = None,
+    dividend_amount: Optional[float] = None,
+    dividend_dte: float = 12.0,
+    now_ref: Optional[datetime] = None,
 ) -> Dict[str, dict]:
     """
-    Fallback mark-to-market generator for saved paper positions when DXLink is offline.
+    Dividend- and forward-curve-aware synthetic mark-to-market generator for saved paper
+    positions / active legs when DXLink is offline.
+      - Uses supplied ForwardCurve when available (exact forward/dividend carry), otherwise
+        computes the symbol's discrete dividend forward consistently with generate_synthetic_chain.
+      - Settles expired options (dte <= 0) at exact intrinsic value (never clamps to 0.01 DTE).
     """
     marks: Dict[str, dict] = {}
     now_iso = datetime.now(timezone.utc).isoformat()
+    sym = (symbol or "SPY").strip().upper()
+
+    # Determine max DTE across specs to resolve default synthetic dividend consistently
+    parsed_dtes: List[float] = []
     for spec in option_specs:
+        try:
+            parsed_dtes.append(compute_dte(spec["expiration"], now=now_ref, settlement_type=spec.get("settlement_type", "PM")))
+        except ValueError:
+            parsed_dtes.append(7.0)
+    max_spec_dte = max(parsed_dtes) if parsed_dtes else 0.0
+    eff_r = curve.risk_free_rate if curve is not None else r
+    div_amt = (
+        default_synthetic_dividend(sym, spot, max(max_spec_dte, 14.0 if dividend_amount else max_spec_dte), dividend_amount=dividend_amount)
+        if curve is None
+        else 0.0
+    )
+    div_T = max(dividend_dte, 0.5) / 365.0
+    pv_div_at_t0 = div_amt * math.exp(-eff_r * div_T) if div_amt > 0 else 0.0
+
+    for spec, dte in zip(option_specs, parsed_dtes):
         opt_sym = spec["option_symbol"]
         exp_str = spec["expiration"]
         strike = float(spec["strike"])
-        right = spec["right"]
+        right = str(spec["right"]).upper()
         base_iv = float(spec.get("current_iv") or spec.get("entry_iv") or 0.19)
         if base_iv > 2.5:
             base_iv = base_iv / 100.0
 
-        try:
-            dte = max(compute_dte(exp_str), 0.01)
-        except ValueError:
-            dte = 7.0
+        # Expired option settles at exact intrinsic value
+        if dte <= 1e-6:
+            intrinsic = max(spot - strike, 0.0) if right == "C" else max(strike - spot, 0.0)
+            if right == "C":
+                delta = 1.0 if spot > strike else (0.5 if abs(spot - strike) < 1e-6 else 0.0)
+            else:
+                delta = -1.0 if spot < strike else (-0.5 if abs(spot - strike) < 1e-6 else 0.0)
+            mid_val = round(intrinsic, 4)
+            marks[opt_sym] = {
+                "symbol": opt_sym,
+                "bid": round(intrinsic, 2),
+                "ask": round(intrinsic, 2),
+                "mid": mid_val,
+                "iv": round(base_iv, 4),
+                "delta": round(delta, 4),
+                "gamma": 0.0,
+                "theta": 0.0,
+                "vega": 0.0,
+                "dte": 0.0,
+                "data_source": "SYNTHETIC",
+                "quote_ts": now_iso,
+                "underlying_ts": now_iso,
+                "quote_age_sec": 0.0,
+                "one_sided": intrinsic == 0.0,
+                "quote_flags": ["expired_intrinsic"],
+            }
+            continue
 
         T = dte / 365.0
-        F = spot * math.exp(r * T)
+        if curve is not None and exp_str in curve.by_exp:
+            F = float(curve.project_forward(exp_str, spot, 0.0))
+            dF_dS = curve.dF_dS(exp_str, 0.0)
+            carry_rate = curve.by_exp[exp_str].carry_rate
+        elif curve is not None:
+            pv_divs = sum(
+                d.amount * math.exp(-eff_r * d.T)
+                for d in curve.dividends
+                if d.dte <= dte + 1e-6
+            )
+            F = max(0.01, (spot - pv_divs) * math.exp(eff_r * T))
+            dF_dS = math.exp(eff_r * T)
+            carry_rate = eff_r
+        else:
+            has_div = div_amt > 0 and dte >= dividend_dte
+            S_stripped = max(0.01, spot - (pv_div_at_t0 if has_div else 0.0))
+            F = S_stripped * math.exp(eff_r * T)
+            dF_dS = math.exp(eff_r * T)
+            carry_rate = eff_r
+
         price, delta, gamma, theta, vega = black76_greeks_scalar(
-            F, strike, dte, base_iv, right, r, dF_dS=math.exp(r * T), carry_rate=r
+            F, strike, dte, base_iv, right, eff_r, dF_dS=dF_dS, carry_rate=carry_rate
         )
         half_sp = max(0.01, round(price * 0.01, 2))
-        bid = max(0.0, round(price - half_sp, 2))
-        ask = max(bid + 0.01, round(price + half_sp, 2))
-        mid = round(0.5 * (bid + ask), 2)
+        if price > half_sp + 0.01:
+            bid = round(price - half_sp, 2)
+            ask = round(price + half_sp, 2)
+            mid = round(price, 4)
+        else:
+            bid = max(0.0, round(price - half_sp, 2))
+            ask = max(bid + 0.01, round(price + half_sp, 2))
+            mid = round(0.5 * (bid + ask), 4)
         is_one_sided = bid == 0.0
         marks[opt_sym] = {
             "symbol": opt_sym,
@@ -255,7 +338,7 @@ def reprice_contracts_synthetically(
             "gamma": round(gamma, 5),
             "theta": round(theta, 4),
             "vega": round(vega, 4),
-            "dte": dte,
+            "dte": round(dte, 4),
             "data_source": "SYNTHETIC",
             "quote_ts": now_iso,
             "underlying_ts": now_iso,

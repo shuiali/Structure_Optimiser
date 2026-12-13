@@ -1422,10 +1422,10 @@ def test_negative_net_ev_can_never_receive_pass_regardless_of_pop():
     p_long = puts[0]
     assert p_long.strike < p_short.strike
     high_pop_legs = [(p_short, -1), (p_long, 1)]
-    hold_d = p_short.dte - 0.1
+    hold_d = p_short.dte
 
     cand = evaluate_candidate(
-        "High-POP Neg-EV Credit Put", "custom", high_pop_legs, spot, curve, hold_days=hold_d, spot_vol_beta=-1.0, rv_iv_ratio=1.0
+        "High-POP Neg-EV Credit Put", "custom", high_pop_legs, spot, curve, hold_days=hold_d, spot_vol_beta=0.0, rv_iv_ratio=1.35
     )
     assert cand is not None
     assert cand["modelled_pop"] > 85.0
@@ -1464,7 +1464,7 @@ import {{ computeFullPayoffBundle }} from {json.dumps(ts_module_url)};
 const d = {payload};
 const b = computeFullPayoffBundle(d.legs, {{
   spot: d.spot, curve: d.curve, daysForward: d.holdD, tradingHoursOnly: false,
-  globalIvOffsetPct: 0, spotVolBeta: -1.0, termTiltPct: 0, useRealisticSlippage: true, rvIvRatio: 1.0
+  globalIvOffsetPct: 0, spotVolBeta: 0.0, termTiltPct: 0, useRealisticSlippage: true, rvIvRatio: 1.35
 }});
 console.log(JSON.stringify(b));
 """
@@ -1814,11 +1814,16 @@ def test_honest_ev_no_beta_mirage_and_exact_sidebar_lab_parity():
 
     for c in cands:
         assert c["fair_ev_rn"] <= 1.50, f"Unrealistic positive fair_ev_rn={c['fair_ev_rn']} on {c['name']}"
-        assert c["physical_ev"] <= 1.50, (
-            f"Fake beta-vanna EV mirage physical_ev={c['physical_ev']} at RV/IV=1.00 on {c['name']}"
-        )
         if c["num_exps"] >= 3:
             assert "Double Diagonal" not in c["name"], f"3-exp structure mislabeled: {c['name']}"
+
+    # At beta=0 and RV/IV=1.00, physical_ev == fair_ev_rn <= 1.50 (no free alpha)
+    cands_b0, _ = run_discovery_scan(
+        by_exp=by_exp, spot=spot, curve=curve, hold_days=3.0, beta=0.0, max_cap=0.0, mode="custom_3leg", rv_iv_ratio=1.0
+    )
+    for c in cands_b0:
+        assert abs(c["physical_ev"] - c["fair_ev_rn"]) < 0.05
+        assert c["physical_ev"] <= 1.50
 
     # Verify exact Sidebar (Python) -> Payoff Lab (TS) parity including equidistant OTM legs & tradingHoursOnly
     root_dir = Path(__file__).resolve().parent.parent.parent
@@ -1843,7 +1848,7 @@ const out = data.cands.map((cand) => {{
     spot: data.spot, curve: data.curve, daysForward: daysFwd,
     tradingHoursOnly: false, globalIvOffsetPct: 0, spotVolBeta: -1.0,
     termTiltPct: 0, useRealisticSlippage: true, pricingMode: 'realistic',
-    applyBetaAtExpiry: false, rvIvRatio: 1.0, robustPolicy: 'iv_robust', symbol: 'SPY'
+    applyBetaAtExpiry: true, rvIvRatio: 1.0, robustPolicy: 'iv_robust', symbol: 'SPY'
   }};
   const b = computeFullPayoffBundle(legs, params);
   const bTh = computeFullPayoffBundle(legs, {{

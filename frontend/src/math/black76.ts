@@ -24,6 +24,7 @@ export interface ExpirationForwardInfo {
   implied_div_amount: number;
   cumulative_div_amount: number;
   atm_iv: number;
+  parity_residuals?: Record<string, number>;
 }
 
 export interface ForwardCurveData {
@@ -110,7 +111,7 @@ export interface TruthAuditResult {
 export interface PointGreeks {
   price: number;
   pnl: number;
-  pnlPct: number;
+  pnlPct: number | null;
   delta: number;
   gamma: number;
   theta: number;
@@ -177,10 +178,11 @@ export interface ScenarioMatrixSummary {
 export interface CapitalBreakdown {
   isDefinedRisk: boolean;
   netDebit: number;
-  estimatedBrokerBpr: number;
-  modelledWorstLoss: number;
-  stressLoss12PctCrush: number;
-  capital: number;
+  estimatedBrokerBpr: number | null;
+  theoreticalMaxLoss: number | null;
+  modelledWorstLoss: number | null;
+  stressLoss12PctCrush: number | null;
+  capital: number | null;
 }
 
 export interface CurveBundle {
@@ -201,10 +203,11 @@ export interface CurveBundle {
   sd1Move: number;
   maxProfit: number;
   worstGridLoss: number;
-  capital: number;
-  estimatedBrokerBpr: number;
-  modelledWorstLoss: number;
-  stressLoss12PctCrush: number;
+  capital: number | null;
+  estimatedBrokerBpr: number | null;
+  theoreticalMaxLoss: number | null;
+  modelledWorstLoss: number | null;
+  stressLoss12PctCrush: number | null;
   isDefinedRisk: boolean;
   netDebit: number;
   pop: number;
@@ -214,7 +217,7 @@ export interface CurveBundle {
   fairEvRn: number;
   expectedShortfall5Pct: number;
   rvIvRatio: number;
-  rocEv: number;
+  rocEv: number | null;
   bufferPct: number;
   downsideBufferPct: number;
   upsideBufferPct: number;
@@ -288,23 +291,160 @@ export function forwardVarianceConservedIv(
   return ivJ * scale;
 }
 
+const AVG_WEIGHTED_MIN_PER_DAY = (0.35 * 7.0 * 1440.0 + 0.65 * 5.0 * 390.0) / 7.0;
+
 function usEasternOffsetMs(utcMs: number): number {
   const y = new Date(utcMs).getUTCFullYear();
   if (y < 2007) return -5 * 3600_000;
   const mar1Dow = new Date(Date.UTC(y, 2, 1)).getUTCDay();
   const secondSunMar = 8 + ((7 - mar1Dow) % 7);
-  const dstStart = Date.UTC(y, 2, secondSunMar, 7, 0, 0); // 02:00 EST
+  const dstStart = Date.UTC(y, 2, secondSunMar, 7, 0, 0); // 02:00 EST = 07:00 UTC
   const nov1Dow = new Date(Date.UTC(y, 10, 1)).getUTCDay();
   const firstSunNov = 1 + ((7 - nov1Dow) % 7);
-  const dstEnd = Date.UTC(y, 10, firstSunNov, 6, 0, 0); // 02:00 EDT
+  const dstEnd = Date.UTC(y, 10, firstSunNov, 6, 0, 0); // 02:00 EDT = 06:00 UTC
   return utcMs >= dstStart && utcMs < dstEnd ? -4 * 3600_000 : -5 * 3600_000;
 }
 
+function dateKeyYmd(y: number, m: number, d: number): string {
+  return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+}
+
+function utcDayFromYmd(y: number, m: number, d: number): Date {
+  return new Date(Date.UTC(y, m - 1, d));
+}
+
+function dateKeyFromUtcDate(dt: Date): string {
+  return dateKeyYmd(dt.getUTCFullYear(), dt.getUTCMonth() + 1, dt.getUTCDate());
+}
+
+function observedUtcDate(y: number, m: number, d: number): Date {
+  const dt = utcDayFromYmd(y, m, d);
+  const dow = dt.getUTCDay();
+  if (dow === 6) return new Date(dt.getTime() - 86_400_000);
+  if (dow === 0) return new Date(dt.getTime() + 86_400_000);
+  return dt;
+}
+
+function nthWeekdayUtc(year: number, month: number, dowJs: number, n: number): Date {
+  const first = utcDayFromYmd(year, month, 1);
+  const offset = (dowJs - first.getUTCDay() + 7) % 7;
+  return new Date(first.getTime() + (offset + 7 * (n - 1)) * 86_400_000);
+}
+
+function lastWeekdayUtc(year: number, month: number, dowJs: number): Date {
+  const nxt = month === 12 ? utcDayFromYmd(year + 1, 1, 1) : utcDayFromYmd(year, month + 1, 1);
+  const last = new Date(nxt.getTime() - 86_400_000);
+  const offset = (last.getUTCDay() - dowJs + 7) % 7;
+  return new Date(last.getTime() - offset * 86_400_000);
+}
+
+function easterSundayUtc(year: number): Date {
+  const a = year % 19;
+  const b = Math.floor(year / 100);
+  const c = year % 100;
+  const d = Math.floor(b / 4);
+  const e = b % 4;
+  const f = Math.floor((b + 8) / 25);
+  const g = Math.floor((b - f + 1) / 3);
+  const h = (19 * a + b - d - g + 15) % 30;
+  const i = Math.floor(c / 4);
+  const k = c % 4;
+  const l = (32 + 2 * e + 2 * i - h - k) % 7;
+  const m = Math.floor((a + 11 * h + 22 * l) / 451);
+  const month = Math.floor((h + l - 7 * m + 114) / 31);
+  const day = ((h + l - 7 * m + 114) % 31) + 1;
+  return utcDayFromYmd(year, month, day);
+}
+
+const _holidayCache = new Map<number, Set<string>>();
+const _earlyCloseCache = new Map<number, Set<string>>();
+
+export function nyseHolidays(year: number): Set<string> {
+  const cached = _holidayCache.get(year);
+  if (cached) return cached;
+  const hols = new Set<string>();
+  const nyd = utcDayFromYmd(year, 1, 1);
+  if (nyd.getUTCDay() !== 6) {
+    hols.add(dateKeyFromUtcDate(observedUtcDate(year, 1, 1)));
+  }
+  const nextNyd = utcDayFromYmd(year + 1, 1, 1);
+  if (nextNyd.getUTCDay() === 6) {
+    hols.add(dateKeyYmd(year, 12, 31));
+  }
+  hols.add(dateKeyFromUtcDate(nthWeekdayUtc(year, 1, 1, 3))); // MLK Day
+  hols.add(dateKeyFromUtcDate(nthWeekdayUtc(year, 2, 1, 3))); // Presidents' Day
+  const goodFri = new Date(easterSundayUtc(year).getTime() - 2 * 86_400_000);
+  hols.add(dateKeyFromUtcDate(goodFri));
+  hols.add(dateKeyFromUtcDate(lastWeekdayUtc(year, 5, 1))); // Memorial Day
+  if (year >= 2022) {
+    hols.add(dateKeyFromUtcDate(observedUtcDate(year, 6, 19))); // Juneteenth
+  }
+  hols.add(dateKeyFromUtcDate(observedUtcDate(year, 7, 4))); // Independence Day
+  hols.add(dateKeyFromUtcDate(nthWeekdayUtc(year, 9, 1, 1))); // Labor Day
+  hols.add(dateKeyFromUtcDate(nthWeekdayUtc(year, 11, 4, 4))); // Thanksgiving
+  hols.add(dateKeyFromUtcDate(observedUtcDate(year, 12, 25))); // Christmas
+  _holidayCache.set(year, hols);
+  return hols;
+}
+
+export function nyseEarlyCloses(year: number): Set<string> {
+  const cached = _earlyCloseCache.get(year);
+  if (cached) return cached;
+  const hols = nyseHolidays(year);
+  const early = new Set<string>();
+  const thanksgiving = nthWeekdayUtc(year, 11, 4, 4);
+  const blackFri = new Date(thanksgiving.getTime() + 86_400_000);
+  const bfKey = dateKeyFromUtcDate(blackFri);
+  if (blackFri.getUTCDay() >= 1 && blackFri.getUTCDay() <= 5 && !hols.has(bfKey)) {
+    early.add(bfKey);
+  }
+  for (const [m, d] of [
+    [7, 3],
+    [12, 24],
+  ]) {
+    const dt = utcDayFromYmd(year, m, d);
+    const key = dateKeyFromUtcDate(dt);
+    if (dt.getUTCDay() >= 1 && dt.getUTCDay() <= 5 && !hols.has(key)) {
+      early.add(key);
+    }
+  }
+  _earlyCloseCache.set(year, early);
+  return early;
+}
+
+function nyseSessionBoundsUtcMs(dayMidnightUtcMs: number): [number, number] | null {
+  const dt = new Date(dayMidnightUtcMs);
+  const dow = dt.getUTCDay();
+  if (dow === 0 || dow === 6) return null;
+  const year = dt.getUTCFullYear();
+  const key = dateKeyFromUtcDate(dt);
+  if (nyseHolidays(year).has(key)) return null;
+  const closeHour = nyseEarlyCloses(year).has(key) ? 13.0 : 16.0;
+  // Probe offset at midday ET (17:00 UTC) so spring/fall DST days use post-transition daytime offset
+  const offMs = usEasternOffsetMs(dayMidnightUtcMs + 17.0 * 3600_000);
+  const openUtc = dayMidnightUtcMs + 9.5 * 3600_000 - offMs;
+  const closeUtc = dayMidnightUtcMs + closeHour * 3600_000 - offMs;
+  return [openUtc, closeUtc];
+}
+
+export function marketAnchorMs(nowMs: number = Date.now()): number {
+  const localMs = nowMs + usEasternOffsetMs(nowMs);
+  const dayUtc = Math.floor(localMs / 86_400_000) * 86_400_000;
+  const bounds = nyseSessionBoundsUtcMs(dayUtc);
+  if (bounds) {
+    if (nowMs >= bounds[0] && nowMs <= bounds[1]) return nowMs;
+    if (nowMs > bounds[1]) return bounds[1];
+  }
+  for (let back = 1; back <= 10; back++) {
+    const pb = nyseSessionBoundsUtcMs(dayUtc - back * 86_400_000);
+    if (pb) return pb[1];
+  }
+  return nowMs;
+}
+
 /**
- * Weights regular trading session minutes (09:30-16:00 ET Mon-Fri) at 1.0x and
- * overnight/weekend minutes at 0.35x, normalized to total weighted minutes up to legDte
- * so t=0 -> 0 and t=legDte -> legDte identically.
- * Matches `effective_decay_days` in `backend/pricing.py`.
+ * NYSE-calendar-aware, expiry-independent trading-hours clock matching `effective_decay_days`
+ * in `backend/pricing.py` to < 1e-6 days across holidays, early closes, weekends, and DST.
  */
 export function effectiveDecayDays(
   calendarDaysForward: number,
@@ -315,43 +455,38 @@ export function effectiveDecayDays(
   if (!tradingHoursOnly || calendarDaysForward <= 0.0 || legDte <= 0.0) {
     return Math.min(Math.max(calendarDaysForward, 0.0), Math.max(legDte, 0.0));
   }
-  if (calendarDaysForward >= legDte) {
+  if (calendarDaysForward >= legDte - 1e-12) {
     return legDte;
   }
 
-  const fallbackMs = Date.parse('2026-12-14T09:30:00-05:00');
   const parsed = timeAnchorIso ? Date.parse(timeAnchorIso) : NaN;
-  const anchorMs = Number.isFinite(parsed) ? parsed : fallbackMs;
+  const anchorMs = Number.isFinite(parsed) ? parsed : marketAnchorMs();
 
   const anchorLocalMs = anchorMs + usEasternOffsetMs(anchorMs);
   const anchorDayFloor = Math.floor(anchorLocalMs / 86_400_000) * 86_400_000;
+  const endMs = anchorMs + calendarDaysForward * 86_400_000;
+  const endLocalMs = endMs + usEasternOffsetMs(endMs);
+  const endDayFloor = Math.floor(endLocalMs / 86_400_000) * 86_400_000;
 
-  const weightedMinutes = (durationDays: number): number => {
-    const totalMin = durationDays * 1440.0;
-    const endMs = anchorMs + durationDays * 86_400_000;
-    const endLocalMs = endMs + usEasternOffsetMs(endMs);
-    const endDayFloor = Math.floor(endLocalMs / 86_400_000) * 86_400_000;
-
-    let rthMin = 0.0;
-    for (let dayUtc = anchorDayFloor; dayUtc <= endDayFloor; dayUtc += 86_400_000) {
-      const dow = new Date(dayUtc).getUTCDay();
-      if (dow >= 1 && dow <= 5) {
-        const offMs = usEasternOffsetMs(dayUtc + 14.5 * 3600_000);
-        const rthStartUtc = dayUtc + 9.5 * 3600_000 - offMs;
-        const rthEndUtc = dayUtc + 16.0 * 3600_000 - offMs;
-        const ovStart = Math.max(anchorMs, rthStartUtc);
-        const ovEnd = Math.min(endMs, rthEndUtc);
-        if (ovEnd > ovStart) {
-          rthMin += (ovEnd - ovStart) / 60_000.0;
-        }
+  const totalMin = calendarDaysForward * 1440.0;
+  let rthMin = 0.0;
+  for (
+    let dayUtc = anchorDayFloor - 86_400_000;
+    dayUtc <= endDayFloor + 86_400_000;
+    dayUtc += 86_400_000
+  ) {
+    const bounds = nyseSessionBoundsUtcMs(dayUtc);
+    if (bounds) {
+      const ovStart = Math.max(anchorMs, bounds[0]);
+      const ovEnd = Math.min(endMs, bounds[1]);
+      if (ovEnd > ovStart) {
+        rthMin += (ovEnd - ovStart) / 60_000.0;
       }
     }
-    return 0.35 * totalMin + 0.65 * rthMin;
-  };
-
-  const totalW = Math.max(weightedMinutes(legDte), 1e-9);
-  const elapsedW = weightedMinutes(calendarDaysForward);
-  return Math.min(legDte, Math.max(0.0, legDte * (elapsedW / totalW)));
+  }
+  const weightedMin = 0.35 * totalMin + 0.65 * rthMin;
+  const effDays = weightedMin / AVG_WEIGHTED_MIN_PER_DAY;
+  return Math.min(legDte, Math.max(0.0, effDays));
 }
 
 function getFrontReference(
@@ -590,7 +725,10 @@ export function verifyCumulativeDefinedRiskClient(legs: ActiveLeg[]): {
   return { ok: true, badExp: null, badCalls: 0, badPuts: 0, expCount: sortedExps.length };
 }
 
-function pairSpreadWidthPenaltyClient(legs: ActiveLeg[], right: 'C' | 'P'): number {
+function pairSpreadWidthByExpClient(
+  legs: ActiveLeg[],
+  right: 'C' | 'P'
+): { sameByExp: Map<string, number>; crossPenalty: number } | null {
   const active = legs.filter((l) => l.enabled && l.qty !== 0 && l.right === right);
   const shorts: ActiveLeg[] = [];
   const longs: ActiveLeg[] = [];
@@ -601,7 +739,8 @@ function pairSpreadWidthPenaltyClient(legs: ActiveLeg[], right: 'C' | 'P'): numb
       for (let i = 0; i < l.qty; i++) longs.push(l);
     }
   }
-  if (shorts.length === 0) return 0.0;
+  const sameByExp = new Map<string, number>();
+  if (shorts.length === 0) return { sameByExp, crossPenalty: 0.0 };
 
   if (right === 'C') {
     shorts.sort((a, b) => (b.dte !== a.dte ? b.dte - a.dte : a.strike - b.strike));
@@ -611,8 +750,7 @@ function pairSpreadWidthPenaltyClient(legs: ActiveLeg[], right: 'C' | 'P'): numb
     longs.sort((a, b) => (a.dte !== b.dte ? a.dte - b.dte : b.strike - a.strike));
   }
 
-  let sameExpNetWidth = 0.0;
-  let crossExpPenalty = 0.0;
+  let crossPenalty = 0.0;
 
   for (const sc of shorts) {
     let bestIdx = -1;
@@ -639,17 +777,20 @@ function pairSpreadWidthPenaltyClient(legs: ActiveLeg[], right: 'C' | 'P'): numb
       }
     }
 
-    if (bestIdx < 0) return 1e9;
+    if (bestIdx < 0) return null;
     const [bestLc] = longs.splice(bestIdx, 1);
     const widthDiff = (right === 'C' ? bestLc.strike - sc.strike : sc.strike - bestLc.strike) * 100.0;
     if (bestLc.expiration === sc.expiration) {
-      sameExpNetWidth += widthDiff;
+      sameByExp.set(sc.expiration, (sameByExp.get(sc.expiration) ?? 0.0) + widthDiff);
     } else {
-      crossExpPenalty += Math.max(0.0, widthDiff);
+      crossPenalty += Math.max(0.0, widthDiff);
     }
   }
 
-  return Math.max(0.0, sameExpNetWidth) + crossExpPenalty;
+  for (const [exp, w] of sameByExp.entries()) {
+    sameByExp.set(exp, Math.max(0.0, w));
+  }
+  return { sameByExp, crossPenalty };
 }
 
 export interface EvalParams {
@@ -679,10 +820,28 @@ export interface SurfaceShockOverrides {
 }
 
 /**
+ * Canonical Spot-Vol beta resolver shared across Selected Time, Front Expiry, and HeatmapMatrix.
+ * Ensures Selected Time evaluated at `frontDte` equals the Front Expiry curve identically.
+ */
+export function resolveEffectiveBeta(
+  daysForward: number,
+  frontDte: number,
+  params: EvalParams,
+  overrideBeta?: number
+): number {
+  if (overrideBeta !== undefined) return overrideBeta;
+  if (params.pricingMode === 'optionstrat') return 0.0;
+  if (params.applyBetaAtExpiry === false && Math.abs(daysForward - frontDte) <= 1e-6 && frontDte > 0) {
+    return 0.0;
+  }
+  return params.spotVolBeta;
+}
+
+/**
  * Pure OptionStrat reference evaluation at (S, daysForward):
  *   - beta = 0, no forwardVarianceConservedIv, no global/tilt shifts
  *   - mid entry fills, zero exit drag
- * Guarantees T+0 at spot equals $0.00 +- $0.01.
+ * Guarantees T+0 at spot equals $0.00 +- $0.01 and exact agreement with `pricingMode: 'optionstrat'`.
  */
 export function evaluateOptionStratReference(
   legs: ActiveLeg[],
@@ -732,10 +891,8 @@ export function evaluateOptionStratReference(
       S,
       daysForward
     );
-    const sigma = Math.min(
-      2.5,
-      Math.max(0.01, (l.baseIvPct > 0 ? l.baseIvPct : l.currentIvPct) / 100.0)
-    );
+    const rawIvPct = l.currentIvPct > 0 ? l.currentIvPct : l.baseIvPct;
+    const sigma = Math.min(2.5, Math.max(0.01, rawIvPct / 100.0));
     const g = black76GreeksScalar(F, l.strike, remDte, sigma, l.right, r, dF_dS, carryRate);
 
     totalVal += l.qty * g.price * 100.0;
@@ -799,15 +956,10 @@ export function evaluatePositionAtPoint(
   const multiExp = new Set(dtes).size > 1;
   const { frontDte: refFrontDte, frontAtmIv } = getFrontReference(active, params.curve);
 
-  const beta =
-    overrideBeta !== undefined
-      ? overrideBeta
-      : isOptionStratMode
-        ? 0.0
-        : params.spotVolBeta;
+  const beta = resolveEffectiveBeta(daysForward, refFrontDte, params, overrideBeta);
   const relMove = (S - params.spot) / Math.max(params.spot, 1e-4);
-  const globalShift = params.globalIvOffsetPct / 100.0 + extraIvShiftDec;
-  const tiltDec = params.termTiltPct / 100.0;
+  const globalShift = (isOptionStratMode ? 0.0 : params.globalIvOffsetPct / 100.0) + extraIvShiftDec;
+  const tiltDec = isOptionStratMode ? 0.0 : params.termTiltPct / 100.0;
   const frontShift = shockOverrides?.frontIvShift ?? 0.0;
   const backShift = shockOverrides?.backIvShift ?? 0.0;
   const putShift = shockOverrides?.putIvShift ?? 0.0;
@@ -945,15 +1097,10 @@ function makeFastScalarEval(
   const multiExp = new Set(dtes).size > 1;
   const { frontDte: refFrontDte, frontAtmIv } = getFrontReference(active, params.curve);
 
-  const beta =
-    overrideBeta !== undefined
-      ? overrideBeta
-      : isOptionStratMode
-        ? 0.0
-        : params.spotVolBeta;
+  const beta = resolveEffectiveBeta(daysForward, refFrontDte, params, overrideBeta);
   const invSpot = 1.0 / Math.max(params.spot, 1e-4);
-  const globalShift = params.globalIvOffsetPct / 100.0 + extraIvShiftDec;
-  const tiltDec = params.termTiltPct / 100.0;
+  const globalShift = (isOptionStratMode ? 0.0 : params.globalIvOffsetPct / 100.0) + extraIvShiftDec;
+  const tiltDec = isOptionStratMode ? 0.0 : params.termTiltPct / 100.0;
   const frontShift = shockOverrides?.frontIvShift ?? 0.0;
   const backShift = shockOverrides?.backIvShift ?? 0.0;
   const putShift = shockOverrides?.putIvShift ?? 0.0;
@@ -1162,7 +1309,8 @@ export function findAtmProfitInterval(
   spot: number,
   loInit: number,
   hiInit: number,
-  nSide: number = 24
+  nSide: number = 48,
+  strikes?: number[]
 ): AtmProfitGeometry {
   const atmPnl = evalFn(spot);
   if (atmPnl <= 0.0) {
@@ -1186,13 +1334,30 @@ export function findAtmProfitInterval(
   const loClamped = Math.max(0.25, Math.min(loInit, spot * 0.99));
   const hiClamped = Math.max(hiInit, spot * 1.01);
 
+  const leftSet = new Set<number>();
+  for (let i = 1; i <= nSide; i++) {
+    leftSet.add(spot + (i / nSide) * (loClamped - spot));
+  }
+  for (const k of strikes ?? []) {
+    if (k > loClamped && k < spot) leftSet.add(k);
+  }
+  const leftPts = Array.from(leftSet).sort((a, b) => b - a);
+
+  const rightSet = new Set<number>();
+  for (let i = 1; i <= nSide; i++) {
+    rightSet.add(spot + (i / nSide) * (hiClamped - spot));
+  }
+  for (const k of strikes ?? []) {
+    if (k > spot && k < hiClamped) rightSet.add(k);
+  }
+  const rightPts = Array.from(rightSet).sort((a, b) => a - b);
+
   let lowerBe: number | null = null;
   let lowerCensored = false;
   let lowerBound = loClamped;
   let prevX = spot;
   let prevF = atmPnl;
-  for (let i = 1; i <= nSide; i++) {
-    const x = spot + (i / nSide) * (loClamped - spot);
+  for (const x of leftPts) {
     const fx = evalFn(x);
     if (fx <= 0.0) {
       lowerBe = brentRoot(evalFn, x, prevX, fx, prevF);
@@ -1229,8 +1394,7 @@ export function findAtmProfitInterval(
   let upperBound = hiClamped;
   prevX = spot;
   prevF = atmPnl;
-  for (let i = 1; i <= nSide; i++) {
-    const x = spot + (i / nSide) * (hiClamped - spot);
+  for (const x of rightPts) {
     const fx = evalFn(x);
     if (fx <= 0.0) {
       upperBe = brentRoot(evalFn, prevX, x, prevF, fx);
@@ -1499,11 +1663,10 @@ export function computeScenarioMatrixClient(
   hiInit: number
 ): ScenarioMatrixSummary {
   const spot = Math.max(params.spot, 1.0);
-  const sym = params.symbol ?? (active[0]?.symbol?.split('_')[0] ?? '');
-  const refBeta =
-    Math.abs(params.spotVolBeta) > 1e-6 ? params.spotVolBeta : defaultSpotVolBeta(sym);
-  const shockVol = 0.015 * Math.abs(refBeta);
+  const effBeta = params.pricingMode === 'optionstrat' ? 0.0 : params.spotVolBeta;
+  const shockVol = -effBeta * 0.015;
   const robustPolicy: RobustPolicy = params.robustPolicy ?? 'iv_robust';
+  const legStrikes = active.map((l) => l.strike);
 
   const specs: {
     id: string;
@@ -1513,12 +1676,13 @@ export function computeScenarioMatrixClient(
     sEval: number;
     ov?: SurfaceShockOverrides;
   }[] = [
-    { id: 'baseline', label: 'Baseline', iv: 0.0, sEval: spot },
-    { id: 'iv_up_3', label: 'IV +3%', iv: 0.03, sEval: spot },
-    { id: 'iv_dn_3', label: 'IV -3%', iv: -0.03, sEval: spot },
+    { id: 'baseline', label: 'Baseline', beta: effBeta, iv: 0.0, sEval: spot },
+    { id: 'iv_up_3', label: 'IV +3%', beta: effBeta, iv: 0.03, sEval: spot },
+    { id: 'iv_dn_3', label: 'IV -3%', beta: effBeta, iv: -0.03, sEval: spot },
     {
       id: 'twist_front_up',
       label: 'Twist +3F/-1B',
+      beta: effBeta,
       iv: 0.0,
       sEval: spot,
       ov: { frontIvShift: 0.03, backIvShift: -0.01 },
@@ -1526,6 +1690,7 @@ export function computeScenarioMatrixClient(
     {
       id: 'twist_front_dn',
       label: 'Twist -3F/+1B',
+      beta: effBeta,
       iv: 0.0,
       sEval: spot,
       ov: { frontIvShift: -0.03, backIvShift: 0.01 },
@@ -1533,6 +1698,7 @@ export function computeScenarioMatrixClient(
     {
       id: 'skew_steepen',
       label: 'Skew Steepen',
+      beta: effBeta,
       iv: 0.0,
       sEval: spot,
       ov: { putIvShift: 0.02, callIvShift: -0.01 },
@@ -1540,6 +1706,7 @@ export function computeScenarioMatrixClient(
     {
       id: 'skew_flatten',
       label: 'Skew Flatten',
+      beta: effBeta,
       iv: 0.0,
       sEval: spot,
       ov: { putIvShift: -0.02, callIvShift: 0.01 },
@@ -1547,20 +1714,21 @@ export function computeScenarioMatrixClient(
     {
       id: 'spot_dn_vol_up',
       label: 'Spot -1σ / IV Up',
-      beta: refBeta,
+      beta: 0.0,
       iv: shockVol,
       sEval: Math.max(0.5, spot - sd1Move),
     },
     {
       id: 'spot_up_vol_dn',
       label: 'Spot +1σ / IV Dn',
-      beta: refBeta,
+      beta: 0.0,
       iv: -shockVol,
       sEval: spot + sd1Move,
     },
     {
       id: 'exec_cost_stress',
       label: 'Exec Cost 50/25',
+      beta: effBeta,
       iv: 0.0,
       sEval: spot,
       ov: { entrySlipFrac: 0.5, exitSlipFrac: 0.25 },
@@ -1582,7 +1750,7 @@ export function computeScenarioMatrixClient(
       false,
       sp.ov
     );
-    const ivl = findAtmProfitInterval(fn, spot, loInit, hiInit, 24);
+    const ivl = findAtmProfitInterval(fn, spot, loInit, hiInit, 48, legStrikes);
     if (baselineAtmPnl === null) baselineAtmPnl = ivl.atm_pnl;
     const scenPnl = Math.abs(sp.sEval - spot) < 1e-9 ? ivl.atm_pnl : fn(sp.sEval);
     rawIntervals.push(ivl);
@@ -1641,7 +1809,8 @@ export function computeScenarioMatrixClient(
 }
 
 /**
- * Unified Capital & Stress Loss Breakdown matching `compute_capital_breakdown` in `backend/pricing.py`.
+ * Unified Multi-Expiry Capital & Pathwise Stress Breakdown matching `compute_capital_breakdown`
+ * in `backend/pricing.py`. Returns `null` capital/BPR/losses when `isDefinedRisk === false`.
  */
 export function computeCapitalBreakdown(
   legs: ActiveLeg[],
@@ -1650,11 +1819,14 @@ export function computeCapitalBreakdown(
 ): CapitalBreakdown {
   const active = legs.filter((l) => l.enabled && l.qty !== 0);
   const netDebit = active.reduce((acc, l) => acc + l.mid * l.qty * 100.0, 0.0);
+  const r2 = (v: number) => Math.round(v * 100) / 100;
+
   if (active.length === 0) {
     return {
       isDefinedRisk: true,
       netDebit: 0.0,
       estimatedBrokerBpr: 0.0,
+      theoreticalMaxLoss: 0.0,
       modelledWorstLoss: 0.0,
       stressLoss12PctCrush: 0.0,
       capital: 50.0,
@@ -1665,82 +1837,141 @@ export function computeCapitalBreakdown(
   if (!defCheck.ok) {
     return {
       isDefinedRisk: false,
-      netDebit: Math.round(netDebit * 100) / 100,
-      estimatedBrokerBpr: 1e9,
-      modelledWorstLoss: 1e9,
-      stressLoss12PctCrush: 1e9,
-      capital: 1e9,
+      netDebit: r2(netDebit),
+      estimatedBrokerBpr: null,
+      theoreticalMaxLoss: null,
+      modelledWorstLoss: null,
+      stressLoss12PctCrush: null,
+      capital: null,
     };
   }
 
-  const callRisk = pairSpreadWidthPenaltyClient(active, 'C');
-  const putRisk = pairSpreadWidthPenaltyClient(active, 'P');
-  if (callRisk >= 1e8 || putRisk >= 1e8) {
+  const callRes = pairSpreadWidthByExpClient(active, 'C');
+  const putRes = pairSpreadWidthByExpClient(active, 'P');
+  if (callRes === null || putRes === null) {
     return {
       isDefinedRisk: false,
-      netDebit: Math.round(netDebit * 100) / 100,
-      estimatedBrokerBpr: 1e9,
-      modelledWorstLoss: 1e9,
-      stressLoss12PctCrush: 1e9,
-      capital: 1e9,
+      netDebit: r2(netDebit),
+      estimatedBrokerBpr: null,
+      theoreticalMaxLoss: null,
+      modelledWorstLoss: null,
+      stressLoss12PctCrush: null,
+      capital: null,
     };
   }
 
-  // Exact 107-point stress grid matching Python `compute_capital_breakdown`
-  const stressGrid: number[] = [Math.max(0.5, spot * 0.15), spot * 0.4, spot * 0.65];
+  // Within the same expiration, take max(call, put); across DISTINCT expirations, SUM!
+  const allExpKeys = new Set<string>([
+    ...callRes.sameByExp.keys(),
+    ...putRes.sameByExp.keys(),
+  ]);
+  let spreadCollateral = callRes.crossPenalty + putRes.crossPenalty;
+  for (const ek of allExpKeys) {
+    spreadCollateral += Math.max(callRes.sameByExp.get(ek) ?? 0.0, putRes.sameByExp.get(ek) ?? 0.0);
+  }
+
+  // Stress grid matching Python `compute_capital_breakdown` (including leg strikes)
+  const gridSet = new Set<number>([Math.max(0.5, spot * 0.15), spot * 0.4, spot * 0.65]);
   const loLin = spot * 0.75;
   const hiLin = spot * 1.25;
   for (let i = 0; i < 101; i++) {
-    stressGrid.push(loLin + (i / 100) * (hiLin - loLin));
+    gridSet.add(loLin + (i / 100) * (hiLin - loLin));
   }
-  stressGrid.push(spot * 1.45, spot * 1.8, spot * 2.5);
+  gridSet.add(spot * 1.45);
+  gridSet.add(spot * 1.8);
+  gridSet.add(spot * 2.5);
+  for (const l of active) gridSet.add(l.strike);
+  const stressGrid = Array.from(gridSet).sort((a, b) => a - b);
 
-  const frontDte = Math.min(...active.map((l) => l.dte));
-  let minValBase = Infinity;
-  let minValCrush = Infinity;
+  // Distinct expirations sorted chronologically
+  const expDtePairs: { dte: number; exp: string }[] = [];
+  const seenExp = new Set<string>();
+  for (const l of active) {
+    const k = `${l.dte}|${l.expiration}`;
+    if (!seenExp.has(k)) {
+      seenExp.add(k);
+      expDtePairs.push({ dte: l.dte, exp: l.expiration });
+    }
+  }
+  expDtePairs.sort((a, b) => (a.dte !== b.dte ? a.dte - b.dte : a.exp.localeCompare(b.exp)));
 
-  for (let i = 0; i < stressGrid.length; i++) {
-    const sp = stressGrid[i];
-    let valBase = 0.0;
-    let valCrush = 0.0;
-    for (const l of active) {
-      const remDte = Math.max(l.dte - frontDte, 0.0);
-      const remT = remDte / 365.0;
-      const { F, r } = projectForward(curve, l.expiration, l.dte, sp, frontDte);
-      const sigBase = Math.max(l.currentIvPct / 100.0, 0.04);
-      const pBase = black76PriceScalar(F, l.strike, remT, sigBase, l.right, r);
-      valBase += l.qty * pBase * 100.0;
-      if (remT > 0.0 && l.qty > 0) {
-        const sigCrush = Math.max((l.currentIvPct / 100.0) * 0.88, 0.04);
-        const pCrush = black76PriceScalar(F, l.strike, remT, sigCrush, l.right, r);
-        valCrush += l.qty * pCrush * 100.0;
-      } else {
-        valCrush += l.qty * pBase * 100.0;
+  let worstLossBase = 0.0;
+  let worstLossCrush = 0.0;
+
+  for (let idxE = 0; idxE < expDtePairs.length; idxE++) {
+    const evalDte = expDtePairs[idxE].dte;
+
+    // Cumulative worst intrinsic liability from strictly earlier expirations
+    let priorExpiredLiability = 0.0;
+    for (let pIdx = 0; pIdx < idxE; pIdx++) {
+      const pItem = expDtePairs[pIdx];
+      const priorLegs = active.filter(
+        (l) => l.expiration === pItem.exp && Math.abs(l.dte - pItem.dte) < 1e-6
+      );
+      if (priorLegs.length === 0) continue;
+      let minPriorPayoff = Infinity;
+      for (let gi = 0; gi < stressGrid.length; gi++) {
+        const sp = stressGrid[gi];
+        let pay = 0.0;
+        for (const pl of priorLegs) {
+          const intr = pl.right === 'C' ? Math.max(sp - pl.strike, 0.0) : Math.max(pl.strike - sp, 0.0);
+          pay += pl.qty * intr * 100.0;
+        }
+        if (pay < minPriorPayoff) minPriorPayoff = pay;
+      }
+      if (minPriorPayoff < 0.0) {
+        priorExpiredLiability += -minPriorPayoff;
       }
     }
-    if (valBase < minValBase) minValBase = valBase;
-    if (valCrush < minValCrush) minValCrush = valCrush;
+
+    let minValBase = Infinity;
+    let minValCrush = Infinity;
+    for (let gi = 0; gi < stressGrid.length; gi++) {
+      const sp = stressGrid[gi];
+      let valBase = 0.0;
+      let valCrush = 0.0;
+      for (const l of active) {
+        if (l.dte < evalDte - 1e-6) continue;
+        const remDte = Math.max(l.dte - evalDte, 0.0);
+        const remT = remDte / 365.0;
+        const { F, r } = projectForward(curve, l.expiration, l.dte, sp, evalDte);
+        const sigBase = Math.max(l.currentIvPct / 100.0, 0.04);
+        const pBase = black76PriceScalar(F, l.strike, remT, sigBase, l.right, r);
+        valBase += l.qty * pBase * 100.0;
+        if (remT > 0.0 && l.qty > 0) {
+          const sigCrush = Math.max((l.currentIvPct / 100.0) * 0.88, 0.04);
+          const pCrush = black76PriceScalar(F, l.strike, remT, sigCrush, l.right, r);
+          valCrush += l.qty * pCrush * 100.0;
+        } else {
+          valCrush += l.qty * pBase * 100.0;
+        }
+      }
+      if (valBase < minValBase) minValBase = valBase;
+      if (valCrush < minValCrush) minValCrush = valCrush;
+    }
+
+    const lossBaseK = Math.max(0.0, -(minValBase - priorExpiredLiability - netDebit));
+    const lossCrushK = Math.max(0.0, -(minValCrush - priorExpiredLiability - netDebit));
+    if (lossBaseK > worstLossBase) worstLossBase = lossBaseK;
+    if (lossCrushK > worstLossCrush) worstLossCrush = lossCrushK;
   }
 
-  const modelledWorstLoss = Math.max(0.0, -(minValBase - netDebit));
-  const stressLoss12PctCrush = Math.max(0.0, -(minValCrush - netDebit));
-  const spreadCollateral = Math.max(callRisk, putRisk);
   const estimatedBrokerBpr = Math.max(0.0, netDebit + spreadCollateral, Math.max(netDebit, 0.0));
-  const capital = Math.max(
+  const theoreticalMaxLoss = Math.max(
     estimatedBrokerBpr,
-    modelledWorstLoss,
-    stressLoss12PctCrush,
-    Math.max(netDebit, 0.0),
-    50.0
+    worstLossBase,
+    worstLossCrush,
+    Math.max(netDebit, 0.0)
   );
+  const capital = Math.max(theoreticalMaxLoss, 50.0);
 
-  const r2 = (v: number) => Math.round(v * 100) / 100;
   return {
     isDefinedRisk: true,
     netDebit: r2(netDebit),
     estimatedBrokerBpr: r2(estimatedBrokerBpr),
-    modelledWorstLoss: r2(modelledWorstLoss),
-    stressLoss12PctCrush: r2(stressLoss12PctCrush),
+    theoreticalMaxLoss: r2(theoreticalMaxLoss),
+    modelledWorstLoss: r2(worstLossBase),
+    stressLoss12PctCrush: r2(worstLossCrush),
     capital: r2(capital),
   };
 }
@@ -1782,6 +2013,7 @@ export function computeFullPayoffBundle(
       worstGridLoss: 0,
       capital: 0,
       estimatedBrokerBpr: 0,
+      theoreticalMaxLoss: 0,
       modelledWorstLoss: 0,
       stressLoss12PctCrush: 0,
       isDefinedRisk: true,
@@ -1855,7 +2087,9 @@ export function computeFullPayoffBundle(
     rawAtmIv = atmLeg.currentIvPct / 100.0;
   }
   const sigmaRef = Math.min(0.75, Math.max(0.08, rawAtmIv));
-  const evalDaysForProb = Math.max(clampedDaysFwd, 0.25);
+  const sigmaPhys = Math.min(1.5, Math.max(0.04, sigmaRef * Math.max(0.25, rvIvRatio)));
+  const sigmaSpan = Math.max(sigmaRef, sigmaPhys);
+  const evalDaysForProb = Math.max(clampedDaysFwd, 0.05);
   const Teval = evalDaysForProb / 365.0;
   const sd1Move = spot * sigmaRef * Math.sqrt(Teval);
 
@@ -1879,33 +2113,33 @@ export function computeFullPayoffBundle(
   const hiP = Math.max(loP + 1.0, maxPrice ?? spot + defaultHalf);
 
   // Unified Capital / Broker BPR calculation (matching Python `compute_capital_breakdown`)
+  // NEVER fabricates finite capital or ROC for undefined-risk structures!
   const defCheck = verifyCumulativeDefinedRiskClient(active);
   const capBd = computeCapitalBreakdown(active, spot, params.curve);
   const entryNetDebit = active.reduce((acc, l) => acc + l.entryPrice * l.qty * 100.0, 0.0);
   const netDebit = params.pricingMode === 'optionstrat' ? capBd.netDebit : entryNetDebit;
-  const capital = capBd.isDefinedRisk
-    ? capBd.capital
-    : Math.max(spot * 20.0, Math.abs(netDebit), 2500.0);
+  const capital: number | null = capBd.isDefinedRisk ? capBd.capital : null;
 
   // -------------------------------------------------------------------------
-  // 1. CANONICAL +-4.5 SD DECISION METRIC GRID (odd N=201 for Simpson quadrature)
+  // 1. CANONICAL +-6.0 SD DECISION METRIC GRID (odd N=241 for Simpson quadrature)
   // -------------------------------------------------------------------------
-  const minStrike = Math.min(...active.map((l) => l.strike));
-  const maxStrike = Math.max(...active.map((l) => l.strike));
+  const legStrikes = active.map((l) => l.strike);
+  const minStrike = Math.min(...legStrikes);
+  const maxStrike = Math.max(...legStrikes);
   const canonLo = Math.max(
     0.5,
     Math.min(
-      spot * Math.exp(-4.5 * sigmaRef * Math.sqrt(Teval)),
-      spot - Math.max(spot * 0.08, 4.5 * sd1Move),
-      minStrike - sd1Move
+      spot * Math.exp(-6.0 * sigmaSpan * Math.sqrt(Teval)),
+      spot - Math.max(spot * 0.10, 6.0 * sd1Move),
+      minStrike - 1.5 * sd1Move
     )
   );
   const canonHi = Math.max(
-    spot * Math.exp(4.5 * sigmaRef * Math.sqrt(Teval)),
-    spot + Math.max(spot * 0.08, 4.5 * sd1Move),
-    maxStrike + sd1Move
+    spot * Math.exp(6.0 * sigmaSpan * Math.sqrt(Teval)),
+    spot + Math.max(spot * 0.10, 6.0 * sd1Move),
+    maxStrike + 1.5 * sd1Move
   );
-  const canonN = 201;
+  const canonN = 241;
   const canonStep = (canonHi - canonLo) / (canonN - 1);
   const canonPrices = new Array<number>(canonN);
   const canonPnl = new Array<number>(canonN);
@@ -1926,8 +2160,8 @@ export function computeFullPayoffBundle(
     if (pReal < worstGridLoss) worstGridLoss = pReal;
   }
 
-  // Exact Brent ATM geometry & disjoint green intervals
-  const atmGeom = findAtmProfitInterval(fastBaseEval, spot, canonLo, canonHi, 24);
+  // Exact Brent ATM geometry & disjoint green intervals (with strike-knot refinement)
+  const atmGeom = findAtmProfitInterval(fastBaseEval, spot, canonLo, canonHi, 48, legStrikes);
   const { greenIntervals, breakevens } = extractGreenIntervalsAndBreakevensClient(
     fastBaseEval,
     canonPrices,
@@ -1936,10 +2170,10 @@ export function computeFullPayoffBundle(
     atmGeom
   );
 
-  // Dual expectancy:
-  //   - fairEvRn: strict risk-neutral RV=IV benchmark (beta=0, forward-implied rnDrift)
-  //   - physicalEv: honest VRP expectancy on constant-surface beta=0 repricing under declared RV/IV
-  //   - modelledPop & expectedShortfall5Pct: realistic curve metrics under physical vol
+  // Coherent distribution metrics:
+  //   - physicalEv, modelledPop, and expectedShortfall5Pct ALL integrate the SAME `canonPnl`
+  //     with `sigmaPhys` and forward/dividend drift `rnDrift`.
+  //   - fairEvRn is reported separately on `canonRnPnl` (beta=0, sigmaRef, rnDrift).
   const rnDist = integrateDistributionMetricsClient(
     canonPrices,
     canonRnPnl,
@@ -1949,36 +2183,28 @@ export function computeFullPayoffBundle(
     greenIntervals,
     rnDrift
   );
-  const sigmaPhys = Math.min(1.5, Math.max(0.04, sigmaRef * Math.max(0.25, rvIvRatio)));
-  const physEvDist = integrateDistributionMetricsClient(
-    canonPrices,
-    canonRnPnl,
-    spot,
-    sigmaPhys,
-    Teval,
-    greenIntervals,
-    0.0
-  );
-  const physTailDist = integrateDistributionMetricsClient(
+  const physDist = integrateDistributionMetricsClient(
     canonPrices,
     canonPnl,
     spot,
     sigmaPhys,
     Teval,
     greenIntervals,
-    0.0
+    rnDrift
   );
 
   const fairEvRn = rnDist.ev;
-  const physicalEv = physEvDist.ev;
-  const modelledPop = physTailDist.popPct;
-  const expectedShortfall5Pct = physTailDist.expectedShortfall5Pct;
+  const physicalEv = physDist.ev;
+  const modelledPop = physDist.popPct;
+  const expectedShortfall5Pct = physDist.expectedShortfall5Pct;
   const pop = modelledPop;
   const ev = physicalEv;
-  const rocEv = (ev / Math.max(capital, 50.0)) * 100.0;
+  const rocEv: number | null =
+    capital !== null && capital > 0 ? (ev / Math.max(capital, 50.0)) * 100.0 : null;
 
   const spotGreeks = evaluatePositionAtPoint(active, spot, clampedDaysFwd, params);
-  spotGreeks.pnlPct = (spotGreeks.pnl / Math.max(capital, 50.0)) * 100.0;
+  spotGreeks.pnlPct =
+    capital !== null && capital > 0 ? (spotGreeks.pnl / Math.max(capital, 50.0)) * 100.0 : null;
 
   const downsideBufferPct = atmGeom.downside_buffer_pct;
   const upsideBufferPct = atmGeom.upside_buffer_pct;
@@ -1997,24 +2223,26 @@ export function computeFullPayoffBundle(
     canonHi
   );
 
-  // Stop-loss / Danger triggers (-5% of capital, min -$35) on canonical domain
+  // Stop-loss / Danger triggers (-5% of capital, min -$35) — suppressed for undefined risk
   const canonAtmIdx = canonPrices.reduce(
     (best, p, idx) => (Math.abs(p - spot) < Math.abs(canonPrices[best] - spot) ? idx : best),
     0
   );
-  const stopThresh = -Math.max(35.0, 0.05 * capital);
   let lowerTrigger: number | null = null;
   let upperTrigger: number | null = null;
-  for (let i = canonAtmIdx; i >= 0; i--) {
-    if (canonPrices[i] < spot && canonPnl[i] <= stopThresh) {
-      lowerTrigger = canonPrices[i];
-      break;
+  if (capital !== null && capital > 0) {
+    const stopThresh = -Math.max(35.0, 0.05 * capital);
+    for (let i = canonAtmIdx; i >= 0; i--) {
+      if (canonPrices[i] < spot && canonPnl[i] <= stopThresh) {
+        lowerTrigger = canonPrices[i];
+        break;
+      }
     }
-  }
-  for (let i = canonAtmIdx; i < canonN; i++) {
-    if (canonPrices[i] > spot && canonPnl[i] <= stopThresh) {
-      upperTrigger = canonPrices[i];
-      break;
+    for (let i = canonAtmIdx; i < canonN; i++) {
+      if (canonPrices[i] > spot && canonPnl[i] <= stopThresh) {
+        upperTrigger = canonPrices[i];
+        break;
+      }
     }
   }
 
@@ -2033,7 +2261,6 @@ export function computeFullPayoffBundle(
   const vegaCurve: number[] = new Array(numPoints);
   const wvegaCurve: number[] = new Array(numPoints);
 
-  const expiryOverrideBeta = params.applyBetaAtExpiry ? undefined : 0.0;
   const step = (hiP - loP) / (numPoints - 1);
   for (let i = 0; i < numPoints; i++) {
     const S = loP + i * step;
@@ -2041,11 +2268,12 @@ export function computeFullPayoffBundle(
 
     const sel = evaluatePositionAtPoint(active, S, clampedDaysFwd, params);
     const t0 = evaluatePositionAtPoint(active, S, 0.0, params);
-    const exp = evaluatePositionAtPoint(active, S, frontDte, params, expiryOverrideBeta);
+    const exp = evaluatePositionAtPoint(active, S, frontDte, params);
     const ghost = evaluateOptionStratReference(active, S, clampedDaysFwd, params);
 
     selectedPnl[i] = sel.pnl;
-    selectedRoc[i] = (sel.pnl / Math.max(capital, 50.0)) * 100.0;
+    selectedRoc[i] =
+      capital !== null && capital > 0 ? (sel.pnl / Math.max(capital, 50.0)) * 100.0 : Number.NaN;
     t0Pnl[i] = t0.pnl;
     expiryPnl[i] = exp.pnl;
     constIvGhostPnl[i] = ghost.pnl;
@@ -2108,9 +2336,10 @@ export function computeFullPayoffBundle(
     worstGridLoss,
     capital,
     estimatedBrokerBpr: capBd.estimatedBrokerBpr,
+    theoreticalMaxLoss: capBd.theoreticalMaxLoss,
     modelledWorstLoss: capBd.modelledWorstLoss,
     stressLoss12PctCrush: capBd.stressLoss12PctCrush,
-    isDefinedRisk: defCheck.ok,
+    isDefinedRisk: capBd.isDefinedRisk,
     netDebit,
     pop,
     modelledPop,
@@ -2160,7 +2389,7 @@ export interface Phase2AuditExtras {
 export function computeClientTruthAudit(
   active: ActiveLeg[],
   params: EvalParams,
-  capital: number,
+  capital: number | null,
   defCheck: ReturnType<typeof verifyCumulativeDefinedRiskClient>,
   ivShockSpan: number,
   maxProfit: number,
@@ -2172,7 +2401,8 @@ export function computeClientTruthAudit(
 ): TruthAuditResult {
   const gates: TruthGate[] = [];
   const spot = params.spot;
-  const capDenom = Math.max(capital, 50.0);
+  const hasFiniteCap = capital !== null && Number.isFinite(capital) && capital > 0;
+  const capDenom = hasFiniteCap ? Math.max(capital, 50.0) : Math.max(spot * 10.0, 1000.0);
   const robustPolicy: RobustPolicy = params.robustPolicy ?? 'iv_robust';
   const minBufPct = extras?.minBufPct ?? 0.75;
 
@@ -2187,25 +2417,74 @@ export function computeClientTruthAudit(
       : `Uncovered back-month short exposure on/after ${defCheck.badExp} (Calls=${defCheck.badCalls}, Puts=${defCheck.badPuts}).`,
   });
 
-  // 2. Parity Integrity
+  // 2. Independent Put-Call-Forward Parity & Quote Integrity Gate
   let t0ModelVal = 0.0;
   let marketMidVal = 0.0;
+  let chainPcpErrDollars = 0.0;
+  let noArbErrDollars = 0.0;
+  let unconvergedCount = 0;
+  const legsByExpK = new Map<string, { C?: ActiveLeg; P?: ActiveLeg }>();
+
   for (const l of active) {
     const { F, r } = projectForward(params.curve, l.expiration, l.dte, spot, 0.0);
-    const p = black76PriceScalar(F, l.strike, Math.max(l.dte, 1e-4) / 365.0, l.baseIvPct / 100.0, l.right, r);
+    const Tleg = Math.max(l.dte, 1e-4) / 365.0;
+    const discLeg = Math.exp(-r * Tleg);
+    const p = black76PriceScalar(F, l.strike, Tleg, l.baseIvPct / 100.0, l.right, r);
     t0ModelVal += l.qty * p * 100.0;
     marketMidVal += l.qty * l.mid * 100.0;
+
+    const intrDisc = discLeg * (l.right === 'C' ? Math.max(F - l.strike, 0.0) : Math.max(l.strike - F, 0.0));
+    const upperB = discLeg * (l.right === 'C' ? F : l.strike);
+    if (l.mid < intrDisc - 1e-4) {
+      noArbErrDollars = Math.max(noArbErrDollars, (intrDisc - l.mid) * Math.abs(l.qty) * 100.0);
+    }
+    if (l.mid > upperB + 1e-4) {
+      noArbErrDollars = Math.max(noArbErrDollars, (l.mid - upperB) * Math.abs(l.qty) * 100.0);
+    }
+    if ((l.quote_flags ?? []).includes('iv_unconverged')) {
+      unconvergedCount += 1;
+    }
+    const info = params.curve?.expirations?.[l.expiration];
+    if (info?.parity_residuals) {
+      const kKey = String(Number(l.strike.toFixed(4)));
+      const resPs = info.parity_residuals[kKey] ?? 0.0;
+      chainPcpErrDollars = Math.max(chainPcpErrDollars, resPs * Math.abs(l.qty) * 100.0);
+    }
+    const pairKey = `${l.expiration}|${l.strike.toFixed(4)}`;
+    const pair = legsByExpK.get(pairKey) ?? {};
+    pair[l.right] = l;
+    legsByExpK.set(pairKey, pair);
   }
-  const parityErr = Math.abs(t0ModelVal - marketMidVal);
+
+  let legPcpErrDollars = 0.0;
+  for (const pair of legsByExpK.values()) {
+    if (pair.C && pair.P) {
+      const { F, r } = projectForward(params.curve, pair.C.expiration, pair.C.dte, spot, 0.0);
+      const Tk = Math.max(pair.C.dte, 1e-4) / 365.0;
+      const discK = Math.exp(-r * Tk);
+      const pcpPs = Math.abs(pair.C.mid - pair.P.mid - discK * (F - pair.C.strike));
+      legPcpErrDollars = Math.max(legPcpErrDollars, pcpPs * 100.0);
+    }
+  }
+
+  const t0ModelErr = Math.abs(t0ModelVal - marketMidVal);
+  const pcpPerShare = Math.max(chainPcpErrDollars, legPcpErrDollars) / 100.0;
+  const pStatus: 'PASS' | 'WARN' | 'FAIL' =
+    unconvergedCount > 0 || noArbErrDollars > 1.5 || pcpPerShare > 0.25 || t0ModelErr > 1.5
+      ? 'FAIL'
+      : pcpPerShare > 0.1 || t0ModelErr > 0.5 || noArbErrDollars > 0.5
+        ? 'WARN'
+        : 'PASS';
+
   gates.push({
     id: 'parity_integrity',
     label: 'Parity',
-    status: parityErr <= 0.5 ? 'PASS' : parityErr <= 1.5 ? 'WARN' : 'FAIL',
-    value: `$${parityErr.toFixed(2)}`,
+    status: pStatus,
+    value: `$${Math.max(t0ModelErr, pcpPerShare).toFixed(2)}`,
     detail:
-      parityErr <= 0.5
-        ? `Implied-forward Black-76 T+0 matches market mid within $${parityErr.toFixed(2)} (<= $0.50).`
-        : `T+0 model-vs-market mid discrepancy is $${parityErr.toFixed(2)}.`,
+      pStatus === 'PASS'
+        ? `Independent put-call-forward parity ($${pcpPerShare.toFixed(3)}/sh <= $0.10) and T+0 model consistency ($${t0ModelErr.toFixed(2)} <= $0.50) verified.`
+        : `Parity/quote integrity check: T+0 model err=$${t0ModelErr.toFixed(2)}, PCP err=$${pcpPerShare.toFixed(3)}/sh, no-arb err=$${noArbErrDollars.toFixed(2)}.`,
   });
 
   // 3. ATM Core Buffer & Robust Intersection
@@ -2298,15 +2577,21 @@ export function computeClientTruthAudit(
     const worstVol = volScens.reduce((m, s) => Math.min(m, s.atm_pnl), Infinity);
 
     if (robustPolicy === 'long_vol_convexity') {
-      if (netVolga > 0.0 && ivUpOk && Math.abs(netWVega) <= 0.35 * capDenom) {
+      if (
+        netVolga > 0.0 &&
+        ivUpOk &&
+        ivDnOk &&
+        Math.abs(netWVega) <= 0.35 * capDenom &&
+        worstVol >= -0.25 * capDenom
+      ) {
         vrStatus = nVolPass >= 4 ? 'PASS' : 'WARN';
-      } else if (netVolga <= 0.0 && !ivUpOk) {
+      } else if ((netVolga <= 0.0 && !ivUpOk) || worstVol < -0.25 * capDenom) {
         vrStatus = 'FAIL';
       } else {
         vrStatus = 'WARN';
       }
       vrVal = `Vg ${netVolga >= 0 ? '+' : ''}${netVolga.toFixed(1)}`;
-      vrDetail = `Long-Vol Convexity mode: Volga=${netVolga.toFixed(2)}, Vanna=${netVanna.toFixed(2)}, W-Vega=$${netWVega.toFixed(0)}, ${nVolPass}/${volScens.length} vol scenarios ATM>0 (worst $${worstVol.toFixed(0)}).`;
+      vrDetail = `Long-Vol Convexity mode: Volga=${netVolga.toFixed(2)}, Vanna=${netVanna.toFixed(2)}, W-Vega=$${netWVega.toFixed(0)}, IV+3%=${ivUpOk ? 'OK' : 'FAIL'}, IV-3%=${ivDnOk ? 'OK' : 'FAIL'}, ${nVolPass}/${volScens.length} vol scenarios ATM>0 (worst $${worstVol.toFixed(0)}).`;
     } else {
       if (!(ivUpOk && ivDnOk) || nVolPass < 4 || worstVol < -0.25 * capDenom) vrStatus = 'FAIL';
       else if (nVolPass < volScens.length) vrStatus = 'WARN';

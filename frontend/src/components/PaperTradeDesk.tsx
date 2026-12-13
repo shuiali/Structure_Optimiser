@@ -34,6 +34,17 @@ export const SavePaperPositionDrawer: React.FC<DrawerProps> = ({ bundle, onClose
   const [notes, setNotes] = useState('');
   const [tags, setTags] = useState(activeFamily);
   const [saving, setSaving] = useState(false);
+  const [overrideUndefinedBpr, setOverrideUndefinedBpr] = useState(false);
+  const [manualBprInput, setManualBprInput] = useState('');
+  const [drawerError, setDrawerError] = useState<string | null>(null);
+
+  const isUndefinedRisk = !bundle.isDefinedRisk || bundle.capital === null;
+  const parsedManualBpr = Number(manualBprInput);
+  const effectiveBpr: number | null = isUndefinedRisk
+    ? overrideUndefinedBpr && Number.isFinite(parsedManualBpr) && parsedManualBpr > 0
+      ? parsedManualBpr
+      : null
+    : bundle.capital;
 
   const enabledLegs = activeLegs.filter((l) => l.enabled && l.qty !== 0);
 
@@ -48,6 +59,11 @@ export const SavePaperPositionDrawer: React.FC<DrawerProps> = ({ bundle, onClose
 
   const handleSave = async () => {
     if (computedLegs.length === 0) return;
+    if (effectiveBpr === null) {
+      setDrawerError('Undefined-risk position requires an explicit finite BPR override before saving.');
+      return;
+    }
+    setDrawerError(null);
     setSaving(true);
     try {
       const payloadLegs = computedLegs.map((l) => {
@@ -96,7 +112,8 @@ export const SavePaperPositionDrawer: React.FC<DrawerProps> = ({ bundle, onClose
           entry_spot: spot,
           current_spot: spot,
           entry_debit: Number(totalDebit.toFixed(2)),
-          capital_bpr: Number(bundle.capital.toFixed(2)),
+          capital_bpr: Number(effectiveBpr.toFixed(2)),
+          allow_undefined_risk: isUndefinedRisk && overrideUndefinedBpr,
           lower_trigger: bundle.lowerTrigger ? Number(bundle.lowerTrigger.toFixed(2)) : null,
           upper_trigger: bundle.upperTrigger ? Number(bundle.upperTrigger.toFixed(2)) : null,
           notes,
@@ -166,7 +183,11 @@ export const SavePaperPositionDrawer: React.FC<DrawerProps> = ({ bundle, onClose
             </div>
             <div>
               <div className="text-[10px] font-sans text-[#94a3b8]">Capital / BPR</div>
-              <div className="font-bold text-amber-300">${bundle.capital.toFixed(2)}</div>
+              {effectiveBpr !== null ? (
+                <div className="font-bold text-amber-300">${effectiveBpr.toFixed(2)}</div>
+              ) : (
+                <div className="font-bold text-rose-400">Undefined Risk</div>
+              )}
             </div>
             <div>
               <div className="text-[10px] font-sans text-[#94a3b8]">Stop Triggers</div>
@@ -176,6 +197,40 @@ export const SavePaperPositionDrawer: React.FC<DrawerProps> = ({ bundle, onClose
               </div>
             </div>
           </div>
+
+          {isUndefinedRisk && (
+            <div className="p-2.5 rounded bg-rose-950/40 border border-rose-500/40 space-y-2 text-[11px]">
+              <div className="font-semibold text-rose-300">
+                Undefined Risk Detected — Finite BPR Cannot Be Computed Automatically
+              </div>
+              <label className="flex items-center gap-1.5 text-rose-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={overrideUndefinedBpr}
+                  onChange={(e) => setOverrideUndefinedBpr(e.target.checked)}
+                  className="accent-rose-500"
+                />
+                <span>Explicitly acknowledge undefined risk &amp; override broker BPR</span>
+              </label>
+              {overrideUndefinedBpr && (
+                <input
+                  type="number"
+                  min={50}
+                  step={100}
+                  placeholder="Enter explicit broker BPR ($)"
+                  value={manualBprInput}
+                  onChange={(e) => setManualBprInput(e.target.value)}
+                  className="w-full h-7 px-2 rounded bg-[#090d14] border border-rose-500/50 font-mono text-[#f8fafc]"
+                />
+              )}
+            </div>
+          )}
+
+          {drawerError && (
+            <div className="p-2 rounded bg-rose-950/60 border border-rose-700 text-rose-200 text-[11px]">
+              {drawerError}
+            </div>
+          )}
 
           {/* Entry Slippage Control */}
           <div>
@@ -263,7 +318,7 @@ export const SavePaperPositionDrawer: React.FC<DrawerProps> = ({ bundle, onClose
           </button>
           <button
             type="button"
-            disabled={saving || computedLegs.length === 0}
+            disabled={saving || computedLegs.length === 0 || effectiveBpr === null}
             onClick={handleSave}
             className="px-4 py-1.5 rounded bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-semibold text-[12px] flex items-center gap-1.5 cursor-pointer"
           >
