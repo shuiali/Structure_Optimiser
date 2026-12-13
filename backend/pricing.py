@@ -61,10 +61,40 @@ def market_anchor(now: Optional[datetime] = None) -> datetime:
     return datetime.combine(prev, dtime(16, 0), ET)
 
 
-def compute_dte(expiration, now: Optional[datetime] = None) -> float:
-    """Calendar days from the market anchor to the expiration's 16:00 ET close."""
+def compute_dte(
+    expiration,
+    now: Optional[datetime] = None,
+    settlement_type: str = "PM",
+    expires_at: Optional[datetime | str] = None,
+) -> float:
+    """
+    Calendar days from the market anchor to the option's settlement timestamp:
+      - If `expires_at` is provided (datetime or ISO string), uses that exact timestamp in ET.
+      - Else `settlement_type == 'PM'` (default): 16:00 ET on expiration date.
+      - Else `settlement_type == 'AM'`: 09:30 ET on expiration date (e.g., standard monthly SPX).
+      - Unsupported settlement types raise ValueError rather than silently assuming 16:00 ET.
+    """
+    if expires_at is not None:
+        if isinstance(expires_at, str):
+            exp_dt = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+        else:
+            exp_dt = expires_at
+        if exp_dt.tzinfo is None:
+            exp_dt = exp_dt.replace(tzinfo=ET)
+        else:
+            exp_dt = exp_dt.astimezone(ET)
+        return max((exp_dt - market_anchor(now)).total_seconds() / 86400.0, 0.0)
+
+    st = (settlement_type or "PM").strip().upper()
+    if st == "PM":
+        close_t = dtime(16, 0)
+    elif st == "AM":
+        close_t = dtime(9, 30)
+    else:
+        raise ValueError(f"Unsupported option settlement_type: {settlement_type!r} (expected 'AM' or 'PM').")
+
     exp_d = date.fromisoformat(expiration) if isinstance(expiration, str) else expiration
-    exp_close = datetime.combine(exp_d, dtime(16, 0), ET)
+    exp_close = datetime.combine(exp_d, close_t, ET)
     return max((exp_close - market_anchor(now)).total_seconds() / 86400.0, 0.0)
 
 
@@ -323,8 +353,15 @@ class OptionContract:
     volga: float = 0.0
     vanna: float = 0.0
     quote_ts: Optional[str] = None
+    bid_ts: Optional[str] = None
+    ask_ts: Optional[str] = None
     underlying_ts: Optional[str] = None
     quote_age_sec: Optional[float] = None
+    bid_age_sec: Optional[float] = None
+    ask_age_sec: Optional[float] = None
+    age_unknown: bool = False
+    settlement_type: str = "PM"
+    expires_at: Optional[str] = None
     data_source: str = "SYNTHETIC"
     one_sided: bool = False
     quote_flags: List[str] = field(default_factory=list)
@@ -355,8 +392,15 @@ class OptionContract:
             "volume": int(self.volume),
             "forward": round(self.forward, 4),
             "quote_ts": self.quote_ts,
+            "bid_ts": self.bid_ts,
+            "ask_ts": self.ask_ts,
             "underlying_ts": self.underlying_ts,
             "quote_age_sec": round(self.quote_age_sec, 3) if self.quote_age_sec is not None else None,
+            "bid_age_sec": round(self.bid_age_sec, 3) if self.bid_age_sec is not None else None,
+            "ask_age_sec": round(self.ask_age_sec, 3) if self.ask_age_sec is not None else None,
+            "age_unknown": bool(self.age_unknown),
+            "settlement_type": self.settlement_type,
+            "expires_at": self.expires_at,
             "data_source": self.data_source,
             "one_sided": bool(self.one_sided),
             "quote_flags": list(self.quote_flags),
@@ -368,8 +412,9 @@ def validate_and_filter_quotes(
     config: Optional[QuoteHygieneConfig] = None,
 ) -> Tuple[List[OptionContract], Dict[str, int]]:
     """
-    Validates bid/ask hygiene (bid >= 0, ask > 0, bid <= ask), flags zero-bid
-    (one_sided) and stale quotes, and returns (valid_contracts, hygiene_stats).
+    Validates bid/ask hygiene (bid >= 0, ask > 0, bid <= ask), checks independent bid/ask
+    timestamp freshness, flags/rejects zero-bid (one_sided), stale, future-timestamped, and
+    unknown-age quotes, and returns (valid_contracts, hygiene_stats).
     """
     cfg = config or QuoteHygieneConfig()
     stats: Dict[str, int] = {
@@ -381,8 +426,11 @@ def validate_and_filter_quotes(
         "crossed": 0,
         "zero_bid_rejected": 0,
         "stale_rejected": 0,
+        "unknown_age_rejected": 0,
         "one_sided_flagged": 0,
         "stale_flagged": 0,
+        "unknown_age_flagged": 0,
+        "future_ts_flagged": 0,
     }
     valid: List[OptionContract] = []
     for c in contracts:
@@ -399,12 +447,45 @@ def validate_and_filter_quotes(
             stats["rejected_total"] += 1
             continue
 
-        flags: List[str] = []
-        is_stale = (
-            c.quote_age_sec is not None
-            and math.isfinite(c.quote_age_sec)
-            and c.quote_age_sec > cfg.max_quote_age_sec
-        )
+        flags: List[str] = [f for f in (c.quote_flags or []) if f not in ("stale", "one_sided", "unknown_age", "future_ts")]
+
+        # Evaluate independent bid/ask ages if provided; worst side governs quote freshness.
+        side_ages: List[float] = []
+        has_future = False
+        for a_val in (c.bid_age_sec, c.ask_age_sec):
+            if a_val is not None:
+                if not math.isfinite(a_val):
+                    c.age_unknown = True
+                elif a_val < -5.0:
+                    has_future = True
+                else:
+                    side_ages.append(max(0.0, float(a_val)))
+
+        if c.quote_age_sec is not None:
+            if not math.isfinite(c.quote_age_sec):
+                c.age_unknown = True
+            elif c.quote_age_sec < -5.0:
+                has_future = True
+            else:
+                side_ages.append(max(0.0, float(c.quote_age_sec)))
+
+        # Missing one side when the other side is tracked marks age_unknown
+        if (c.bid_age_sec is None) != (c.ask_age_sec is None):
+            c.age_unknown = True
+
+        # Live quotes with no finite timestamp at all have unknown freshness
+        if (c.data_source or "").upper() == "LIVE" and not side_ages and not has_future:
+            c.age_unknown = True
+
+        eff_age: Optional[float] = max(side_ages) if side_ages else None
+        if eff_age is not None:
+            c.quote_age_sec = round(eff_age, 3)
+
+        if has_future:
+            flags.append("future_ts")
+            stats["future_ts_flagged"] += 1
+
+        is_stale = eff_age is not None and eff_age > cfg.max_quote_age_sec
         if is_stale:
             flags.append("stale")
             stats["stale_flagged"] += 1
@@ -412,6 +493,20 @@ def validate_and_filter_quotes(
                 stats["stale_rejected"] += 1
                 stats["rejected_total"] += 1
                 continue
+
+        if c.age_unknown:
+            flags.append("unknown_age")
+            stats["unknown_age_flagged"] += 1
+            if cfg.reject_stale:
+                stats["unknown_age_rejected"] += 1
+                stats["stale_rejected"] += 1
+                stats["rejected_total"] += 1
+                continue
+
+        if has_future and cfg.reject_stale:
+            stats["stale_rejected"] += 1
+            stats["rejected_total"] += 1
+            continue
 
         is_one_sided = c.bid == 0.0
         if is_one_sided:

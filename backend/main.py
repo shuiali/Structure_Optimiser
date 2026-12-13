@@ -5,15 +5,20 @@ Option Architect v2.0 — FastAPI Backend, REST + WebSocket MTM & Static Worksta
 from __future__ import annotations
 
 import asyncio
+from datetime import date
+import math
 import os
 from pathlib import Path
-from typing import Dict, List, Optional
+import re
+from typing import Dict, List, Literal, Optional
+from urllib.parse import unquote
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .optimizers import group_by_exp, run_discovery_scan
 from .paper_db import PaperTradeDB
@@ -64,6 +69,25 @@ def _resolve_cors_origins() -> List[str]:
 
 
 app = FastAPI(title="Option Architect v2.0", version="2.0.0")
+
+
+def _sanitize_json_val(val):
+    if isinstance(val, float) and not math.isfinite(val):
+        return str(val)
+    if isinstance(val, BaseException):
+        return str(val)
+    if isinstance(val, dict):
+        return {k: _sanitize_json_val(v) for k, v in val.items()}
+    if isinstance(val, (list, tuple)):
+        return [_sanitize_json_val(v) for v in val]
+    return val
+
+
+@app.exception_handler(RequestValidationError)
+async def _validation_exception_handler(_request: Request, exc: RequestValidationError):
+    return JSONResponse(status_code=422, content={"detail": _sanitize_json_val(exc.errors())})
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_resolve_cors_origins(),
@@ -88,81 +112,250 @@ STATE: Dict[str, object] = {
 # REQUEST SCHEMAS
 # =============================================================================
 
-class ScanRequest(BaseModel):
-    symbol: str = "SPY"
-    source: str = "synthetic"  # "synthetic" | "tastytrade"
-    term_regime: str = "normal"  # "normal" | "backwardation" | "flat"
-    synthetic_spot: float = 0.0
-    dividend_amount: Optional[float] = None
-    client_secret: str = ""
-    refresh_token: str = ""
-    min_dte: float = 0.0
-    max_dte: float = 45.0
-    max_capital: float = 0.0
-    hold_days: float = 3.0
-    spot_vol_beta: Optional[float] = None  # None = asset-class default (-1.0 index / -0.35 stock)
-    mode: str = "all"  # "all" | "custom_3leg" | "triple_exp" | "flyagonal" | "zero_vega_convexity" | "milp"
-    rank_mode: str = "balanced"  # "balanced" | "robust_buffer" | "expectancy" | "iv_robust" | "long_vol_convexity"
-    max_leg_qty: int = 3
-    min_sym_buffer_pct: float = 2.0
+_SYMBOL_RE = re.compile(r"^[A-Za-z0-9.\-^]{1,16}$")
+
+
+def _validate_symbol_str(v: str) -> str:
+    sym = (v or "").strip().upper()
+    if not _SYMBOL_RE.match(sym):
+        raise ValueError(f"Invalid ticker symbol: {v!r}")
+    return sym
+
+
+def _validate_iso_date(v: str) -> str:
+    s = (v or "").strip()
+    try:
+        date.fromisoformat(s)
+    except ValueError as exc:
+        raise ValueError(f"Invalid ISO expiration date (expected YYYY-MM-DD): {v!r}") from exc
+    return s
+
+
+def _validate_right(v: str) -> str:
+    s = (v or "").strip().upper()
+    if s not in ("C", "P"):
+        raise ValueError(f"Invalid option right: {v!r} (expected 'C' or 'P')")
+    return s
+
+
+class _StrictModel(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
+
+class ScanRequest(_StrictModel):
+    symbol: str = Field(default="SPY", min_length=1, max_length=16)
+    source: Literal["synthetic", "tastytrade"] = "synthetic"
+    term_regime: Literal["normal", "backwardation", "flat"] = "normal"
+    synthetic_spot: float = Field(default=0.0, ge=0.0, le=1_000_000.0)
+    dividend_amount: Optional[float] = Field(default=None, ge=0.0, le=1_000.0)
+    client_secret: str = Field(default="", max_length=512)
+    refresh_token: str = Field(default="", max_length=2048)
+    min_dte: float = Field(default=0.0, ge=0.0, le=1_825.0)
+    max_dte: float = Field(default=45.0, ge=0.0, le=1_825.0)
+    max_capital: float = Field(default=0.0, ge=0.0, le=100_000_000.0)
+    hold_days: float = Field(default=3.0, ge=0.0, le=1_825.0)
+    spot_vol_beta: Optional[float] = Field(default=None, ge=-10.0, le=10.0)
+    mode: Literal[
+        "all",
+        "custom_3leg",
+        "triple_exp",
+        "flyagonal",
+        "zero_vega_convexity",
+        "milp",
+    ] = "all"
+    rank_mode: Literal[
+        "balanced",
+        "robust_buffer",
+        "expectancy",
+        "iv_robust",
+        "long_vol_convexity",
+        "score",
+    ] = "balanced"
+    max_leg_qty: int = Field(default=3, ge=1, le=20)
+    min_sym_buffer_pct: float = Field(default=2.0, ge=0.0, le=100.0)
     enable_beam_search: bool = True
     balance_wvega: bool = True
     allow_fallback: bool = True
     live_only: bool = False
     reject_zero_bid: bool = False
     reject_stale: bool = False
-    max_quote_age_sec: float = 300.0
-    rv_iv_ratio: float = 1.0
-    robust_policy: str = "iv_robust"
+    max_quote_age_sec: float = Field(default=300.0, gt=0.0, le=86_400.0)
+    rv_iv_ratio: float = Field(default=1.0, gt=0.0, le=5.0)
+    robust_policy: Literal["iv_robust", "long_vol_convexity"] = "iv_robust"
+
+    @field_validator("symbol")
+    @classmethod
+    def _v_symbol(cls, v: str) -> str:
+        return _validate_symbol_str(v)
+
+    @model_validator(mode="after")
+    def _v_dte_bounds(self) -> "ScanRequest":
+        if self.min_dte > self.max_dte:
+            raise ValueError(f"min_dte ({self.min_dte}) cannot exceed max_dte ({self.max_dte}).")
+        return self
 
 
-class CreatePaperPositionRequest(BaseModel):
-    name: str
-    symbol: str
-    family: str = "custom"
-    entry_spot: float
-    current_spot: Optional[float] = None
+class PaperLegInput(_StrictModel):
+    option_symbol: Optional[str] = Field(default=None, max_length=64)
+    symbol: Optional[str] = Field(default=None, max_length=64)
+    expiration: str
+    strike: float = Field(gt=0.0, le=1_000_000.0)
+    right: Literal["C", "P"]
+    qty: int = Field(ge=-1_000, le=1_000)
+    entry_price: float = Field(ge=0.0, le=1_000_000.0)
+    current_price: Optional[float] = Field(default=None, ge=0.0, le=1_000_000.0)
+    entry_iv: Optional[float] = Field(default=None, gt=0.0, le=500.0)
+    current_iv: Optional[float] = Field(default=None, gt=0.0, le=500.0)
+    iv: Optional[float] = Field(default=None, gt=0.0, le=500.0)
+    bid: Optional[float] = Field(default=None, ge=0.0, le=1_000_000.0)
+    ask: Optional[float] = Field(default=None, ge=0.0, le=1_000_000.0)
+    delta: float = Field(default=0.0, ge=-1.5, le=1.5)
+    gamma: float = Field(default=0.0, ge=-10.0, le=10.0)
+    theta: float = Field(default=0.0, ge=-10_000.0, le=10_000.0)
+    vega: float = Field(default=0.0, ge=-10_000.0, le=10_000.0)
+    dte: Optional[float] = Field(default=None, ge=0.0, le=3_650.0)
+
+    @field_validator("expiration")
+    @classmethod
+    def _v_exp(cls, v: str) -> str:
+        return _validate_iso_date(v)
+
+    @field_validator("right", mode="before")
+    @classmethod
+    def _v_right(cls, v: str) -> str:
+        return _validate_right(v)
+
+    @field_validator("qty")
+    @classmethod
+    def _v_qty(cls, v: int) -> int:
+        if v == 0:
+            raise ValueError("Leg quantity must be non-zero.")
+        return v
+
+    @model_validator(mode="after")
+    def _v_quotes(self) -> "PaperLegInput":
+        if self.bid is not None and self.ask is not None:
+            if self.bid > self.ask:
+                raise ValueError(f"Crossed quote: bid ({self.bid}) > ask ({self.ask}).")
+            if self.ask <= 0.0:
+                raise ValueError("Quote ask must be positive.")
+        return self
+
+
+class CreatePaperPositionRequest(_StrictModel):
+    name: str = Field(min_length=1, max_length=200)
+    symbol: str = Field(min_length=1, max_length=16)
+    family: str = Field(default="custom", max_length=64)
+    entry_spot: float = Field(gt=0.0, le=1_000_000.0)
+    current_spot: Optional[float] = Field(default=None, gt=0.0, le=1_000_000.0)
     entry_debit: Optional[float] = None
-    capital_bpr: float
-    lower_trigger: Optional[float] = None
-    upper_trigger: Optional[float] = None
-    notes: str = ""
-    tags: str = ""
+    capital_bpr: Optional[float] = Field(default=None, gt=0.0, le=100_000_000.0)
+    allow_undefined_risk: bool = False
+    lower_trigger: Optional[float] = Field(default=None, gt=0.0, le=1_000_000.0)
+    upper_trigger: Optional[float] = Field(default=None, gt=0.0, le=1_000_000.0)
+    notes: str = Field(default="", max_length=10_000)
+    tags: str = Field(default="", max_length=500)
     audit: dict = Field(default_factory=dict)
-    legs: List[dict]
+    legs: List[PaperLegInput] = Field(min_length=1, max_length=30)
+
+    @field_validator("symbol")
+    @classmethod
+    def _v_symbol(cls, v: str) -> str:
+        return _validate_symbol_str(v)
 
 
-class MarkToMarketRequest(BaseModel):
+class MarkToMarketRequest(_StrictModel):
     prefer_live: bool = True
     live_only: bool = False
-    synthetic_spot: float = 0.0
-    client_secret: str = ""
-    refresh_token: str = ""
+    synthetic_spot: float = Field(default=0.0, ge=0.0, le=1_000_000.0)
+    synthetic_spots: Optional[Dict[str, float]] = None
+    client_secret: str = Field(default="", max_length=512)
+    refresh_token: str = Field(default="", max_length=2048)
+
+    @field_validator("synthetic_spots")
+    @classmethod
+    def _v_synth_spots(cls, v: Optional[Dict[str, float]]) -> Optional[Dict[str, float]]:
+        if v is None:
+            return None
+        if len(v) > 200:
+            raise ValueError("synthetic_spots exceeds maximum size of 200 symbols.")
+        cleaned: Dict[str, float] = {}
+        for k, val in v.items():
+            sym = _validate_symbol_str(k)
+            fv = float(val)
+            if not math.isfinite(fv) or fv <= 0.0 or fv > 1_000_000.0:
+                raise ValueError(f"Invalid synthetic spot for {sym}: {val!r}")
+            cleaned[sym] = fv
+        return cleaned
 
 
-class ClosePositionRequest(BaseModel):
+class ClosePositionRequest(_StrictModel):
     custom_fills: Optional[Dict[int, float]] = None
-    notes: Optional[str] = None
+    notes: Optional[str] = Field(default=None, max_length=10_000)
+
+    @field_validator("custom_fills")
+    @classmethod
+    def _v_fills(cls, v: Optional[Dict[int, float]]) -> Optional[Dict[int, float]]:
+        if v is None:
+            return None
+        for k, val in v.items():
+            fv = float(val)
+            if not math.isfinite(fv) or fv < 0.0 or fv > 1_000_000.0:
+                raise ValueError(f"Invalid custom fill for leg {k}: {val!r}")
+        return v
 
 
-class CloseOrRollLegRequest(BaseModel):
-    close_price: Optional[float] = None
-    new_leg: Optional[dict] = None
+class CloseOrRollLegRequest(_StrictModel):
+    close_price: Optional[float] = Field(default=None, ge=0.0, le=1_000_000.0)
+    new_leg: Optional[PaperLegInput] = None
+    allow_undefined_risk: bool = False
 
 
-class JournalUpdateRequest(BaseModel):
-    notes: str = ""
-    tags: str = ""
+class JournalUpdateRequest(_StrictModel):
+    notes: str = Field(default="", max_length=10_000)
+    tags: str = Field(default="", max_length=500)
 
 
-class RefreshActiveLegsRequest(BaseModel):
-    symbol: str
-    spot: float = 0.0
+class RefreshLegInput(_StrictModel):
+    option_symbol: str = Field(min_length=1, max_length=64)
+    expiration: str
+    strike: float = Field(gt=0.0, le=1_000_000.0)
+    right: Literal["C", "P"]
+    current_iv: Optional[float] = Field(default=None, gt=0.0, le=500.0)
+    entry_iv: Optional[float] = Field(default=None, gt=0.0, le=500.0)
+    bid: Optional[float] = Field(default=None, ge=0.0, le=1_000_000.0)
+    ask: Optional[float] = Field(default=None, ge=0.0, le=1_000_000.0)
+
+    @field_validator("expiration")
+    @classmethod
+    def _v_exp(cls, v: str) -> str:
+        return _validate_iso_date(v)
+
+    @field_validator("right", mode="before")
+    @classmethod
+    def _v_right(cls, v: str) -> str:
+        return _validate_right(v)
+
+    @model_validator(mode="after")
+    def _v_quotes(self) -> "RefreshLegInput":
+        if self.bid is not None and self.ask is not None and self.bid > self.ask:
+            raise ValueError(f"Crossed quote: bid ({self.bid}) > ask ({self.ask}).")
+        return self
+
+
+class RefreshActiveLegsRequest(_StrictModel):
+    symbol: str = Field(min_length=1, max_length=16)
+    spot: float = Field(default=0.0, ge=0.0, le=1_000_000.0)
     prefer_live: bool = True
     live_only: bool = False
-    client_secret: str = ""
-    refresh_token: str = ""
-    legs: List[dict]
+    client_secret: str = Field(default="", max_length=512)
+    refresh_token: str = Field(default="", max_length=2048)
+    legs: List[RefreshLegInput] = Field(min_length=1, max_length=30)
+
+    @field_validator("symbol")
+    @classmethod
+    def _v_symbol(cls, v: str) -> str:
+        return _validate_symbol_str(v)
 
 
 # =============================================================================
@@ -292,7 +485,7 @@ async def api_refresh_active_legs(req: RefreshActiveLegsRequest) -> dict:
     try:
         spot, marks, src = await fetch_live_or_synthetic_marks(
             symbol=req.symbol,
-            option_specs=req.legs,
+            option_specs=[l.model_dump() for l in req.legs],
             fallback_spot=fallback_spot,
             prefer_live=req.prefer_live,
             client_secret=req.client_secret,
@@ -410,7 +603,10 @@ async def api_close_paper_position(pos_id: int, req: ClosePositionRequest) -> di
 async def api_close_or_roll_leg(pos_id: int, leg_id: int, req: CloseOrRollLegRequest) -> dict:
     try:
         return PAPER_DB.close_or_roll_leg(
-            pos_id, leg_id, close_price=req.close_price, new_leg=req.new_leg
+            pos_id,
+            leg_id,
+            close_price=req.close_price,
+            new_leg=req.new_leg.model_dump() if req.new_leg is not None else None,
         )
     except (KeyError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -477,15 +673,43 @@ if (FRONTEND_DIST / "assets").exists():
     app.mount("/assets", StaticFiles(directory=str(FRONTEND_DIST / "assets")), name="assets")
 
 
+def _has_path_traversal(raw_path: str) -> bool:
+    """Detects single- or multi-encoded traversal segments, backslashes, or NUL bytes."""
+    cur = raw_path
+    for _ in range(3):
+        if "\x00" in cur or "\\" in cur:
+            return True
+        parts = [p for p in cur.split("/") if p]
+        if any(p in ("..", ".") for p in parts):
+            return True
+        decoded = unquote(cur)
+        if decoded == cur:
+            break
+        cur = decoded
+    return False
+
+
 @app.get("/{full_path:path}", include_in_schema=False)
 async def serve_spa(full_path: str):
-    if full_path.startswith("api/"):
+    if full_path.startswith("api/") or full_path == "api":
         raise HTTPException(status_code=404, detail="API route not found")
-    candidate_file = FRONTEND_DIST / full_path
-    if full_path and candidate_file.is_file():
-        return FileResponse(str(candidate_file))
-    index_html = FRONTEND_DIST / "index.html"
-    if index_html.is_file():
+    if _has_path_traversal(full_path):
+        raise HTTPException(status_code=404, detail="Not found")
+
+    dist_root = FRONTEND_DIST.resolve()
+    if full_path:
+        clean_rel = full_path.lstrip("/")
+        try:
+            candidate_file = (dist_root / clean_rel).resolve()
+        except (OSError, ValueError):
+            raise HTTPException(status_code=404, detail="Not found")
+        if not candidate_file.is_relative_to(dist_root):
+            raise HTTPException(status_code=404, detail="Not found")
+        if candidate_file != dist_root and candidate_file.is_file():
+            return FileResponse(str(candidate_file))
+
+    index_html = (dist_root / "index.html").resolve()
+    if index_html.is_relative_to(dist_root) and index_html.is_file():
         return FileResponse(str(index_html))
     return PlainTextResponse(
         "Option Architect v2.0 API is running. Build the frontend (`cd frontend && npm run build`) or run `python start.py`.",
