@@ -30,6 +30,7 @@ export const SavePaperPositionDrawer: React.FC<DrawerProps> = ({ bundle, onClose
   } = useAppStore();
 
   const [posName, setPosName] = useState(activeName);
+  const [useLabEntryFills, setUseLabEntryFills] = useState(true);
   const [slippagePct, setSlippagePct] = useState(30); // % of half-spread
   const [notes, setNotes] = useState('');
   const [tags, setTags] = useState(activeFamily);
@@ -49,9 +50,12 @@ export const SavePaperPositionDrawer: React.FC<DrawerProps> = ({ bundle, onClose
   const enabledLegs = activeLegs.filter((l) => l.enabled && l.qty !== 0);
 
   const computedLegs = enabledLegs.map((l) => {
+    if (useLabEntryFills) {
+      return { ...l, computedFill: Number(l.entryPrice.toFixed(4)) };
+    }
     const halfSp = Math.max(0, (l.ask - l.bid) * 0.5);
     const slip = (slippagePct / 100.0) * halfSp;
-    const fill = Number((l.mid + (l.qty > 0 ? slip : -slip)).toFixed(2));
+    const fill = Number((l.mid + (l.qty > 0 ? slip : -slip)).toFixed(4));
     return { ...l, computedFill: fill };
   });
 
@@ -232,21 +236,34 @@ export const SavePaperPositionDrawer: React.FC<DrawerProps> = ({ bundle, onClose
             </div>
           )}
 
-          {/* Entry Slippage Control */}
-          <div>
-            <div className="flex justify-between text-[11px] mb-1">
-              <span className="text-[#94a3b8]">Simulated Entry Fill Slippage (% Half-Spread)</span>
-              <span className="font-mono text-cyan-300">{slippagePct}%</span>
-            </div>
-            <input
-              type="range"
-              min={0}
-              max={100}
-              step={5}
-              value={slippagePct}
-              onChange={(e) => setSlippagePct(Number(e.target.value))}
-              className="w-full"
-            />
+          {/* Entry Fill Mode & Slippage Control (preserves custom LegBuilderDock fills by default) */}
+          <div className="space-y-1.5">
+            <label className="flex items-center gap-1.5 text-[11px] text-[#cbd5e1] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={useLabEntryFills}
+                onChange={(e) => setUseLabEntryFills(e.target.checked)}
+                className="accent-emerald-500"
+              />
+              <span>Preserve custom Leg Builder entry fills</span>
+            </label>
+            {!useLabEntryFills && (
+              <div>
+                <div className="flex justify-between text-[11px] mb-1">
+                  <span className="text-[#94a3b8]">Simulated Entry Fill Slippage (% Half-Spread)</span>
+                  <span className="font-mono text-cyan-300">{slippagePct}%</span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  step={5}
+                  value={slippagePct}
+                  onChange={(e) => setSlippagePct(Number(e.target.value))}
+                  className="w-full"
+                />
+              </div>
+            )}
           </div>
 
           {/* Staged Legs Preview */}
@@ -336,8 +353,10 @@ export const PaperTradeDesk: React.FC = () => {
     paperSummary,
     paperPositions,
     isPaperLoading,
+    symbol,
     source,
     spot,
+    liveOnly,
     clientSecret,
     refreshToken,
     fetchPaperPortfolio,
@@ -345,6 +364,8 @@ export const PaperTradeDesk: React.FC = () => {
   } = useAppStore();
 
   const [markingAll, setMarkingAll] = useState(false);
+  const [deskError, setDeskError] = useState<string | null>(null);
+  const [deskNotice, setDeskNotice] = useState<string | null>(null);
   const [editingJournalId, setEditingJournalId] = useState<number | null>(null);
   const [journalNotes, setJournalNotes] = useState('');
   const [journalTags, setJournalTags] = useState('');
@@ -358,6 +379,30 @@ export const PaperTradeDesk: React.FC = () => {
   const [rollNewExp, setRollNewExp] = useState('');
   const [rollNewStrike, setRollNewStrike] = useState('');
   const [rollNewPrice, setRollNewPrice] = useState('');
+  const [rollQuote, setRollQuote] = useState<{
+    mid: number;
+    iv: number;
+    delta: number;
+    gamma: number;
+    theta: number;
+    vega: number;
+    dte: number;
+    source: string;
+  } | null>(null);
+  const [rollFetchingQuote, setRollFetchingQuote] = useState(false);
+  const [rollError, setRollError] = useState<string | null>(null);
+  const [rollAllowUndefined, setRollAllowUndefined] = useState(false);
+
+  const parseErrorDetail = async (resp: Response, fallback: string): Promise<string> => {
+    try {
+      const body = await resp.json();
+      if (typeof body?.detail === 'string') return body.detail;
+      if (Array.isArray(body?.detail) && body.detail[0]?.msg) return String(body.detail[0].msg);
+    } catch {
+      // ignore non-json error bodies
+    }
+    return `${fallback} (HTTP ${resp.status})`;
+  };
 
   useEffect(() => {
     fetchPaperPortfolio();
@@ -365,86 +410,291 @@ export const PaperTradeDesk: React.FC = () => {
 
   const handleMtmAll = async () => {
     setMarkingAll(true);
+    setDeskError(null);
+    setDeskNotice(null);
     try {
-      await fetch('/api/paper/mtm-all', {
+      const syntheticSpots =
+        source === 'synthetic' && symbol && Number.isFinite(spot) && spot > 0
+          ? { [symbol.toUpperCase()]: spot }
+          : undefined;
+      const resp = await fetch('/api/paper/mtm-all', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           prefer_live: source === 'tastytrade',
-          synthetic_spot: source === 'synthetic' ? spot : 0,
+          live_only: liveOnly,
+          synthetic_spot: 0,
+          synthetic_spots: syntheticSpots,
           client_secret: clientSecret,
           refresh_token: refreshToken,
         }),
       });
+      if (!resp.ok) {
+        setDeskError(await parseErrorDetail(resp, 'Mark-to-market failed'));
+        return;
+      }
       await fetchPaperPortfolio();
+      setDeskNotice('Updated mark-to-market prices for open paper positions.');
+    } catch (err) {
+      setDeskError(err instanceof Error ? err.message : 'Network error during mark-to-market.');
     } finally {
       setMarkingAll(false);
     }
   };
 
   const handleClosePosition = async (pos: PaperPositionRecord) => {
-    await fetch(`/api/paper/positions/${pos.id}/close`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({}),
-    });
-    await fetchPaperPortfolio();
+    setDeskError(null);
+    setDeskNotice(null);
+    try {
+      const resp = await fetch(`/api/paper/positions/${pos.id}/close`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      if (!resp.ok) {
+        setDeskError(await parseErrorDetail(resp, `Failed to close position #${pos.id}`));
+        return;
+      }
+      await fetchPaperPortfolio();
+      setDeskNotice(`Closed position #${pos.id} (${pos.symbol}).`);
+    } catch (err) {
+      setDeskError(err instanceof Error ? err.message : 'Network error closing position.');
+    }
   };
 
-  const handleCloseSingleLeg = async (posId: number, leg: PaperLegRecord) => {
-    await fetch(`/api/paper/positions/${posId}/legs/${leg.id}/close-or-roll`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ close_price: leg.current_price }),
-    });
-    await fetchPaperPortfolio();
+  const handleCloseSingleLeg = async (
+    posId: number,
+    leg: PaperLegRecord,
+    allowUndefinedRisk: boolean = false
+  ) => {
+    setDeskError(null);
+    setDeskNotice(null);
+    try {
+      const resp = await fetch(`/api/paper/positions/${posId}/legs/${leg.id}/close-or-roll`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          close_price: leg.current_price,
+          allow_undefined_risk: allowUndefinedRisk,
+        }),
+      });
+      if (!resp.ok) {
+        const msg = await parseErrorDetail(resp, 'Failed to close leg');
+        if (!allowUndefinedRisk && msg.toLowerCase().includes('undefined (naked) risk')) {
+          const confirmed = window.confirm(
+            `${msg}\n\nClosing this protective leg will leave an undefined-risk naked short. Confirm anyway?`
+          );
+          if (confirmed) {
+            await handleCloseSingleLeg(posId, leg, true);
+          } else {
+            setDeskError(msg);
+          }
+          return;
+        }
+        setDeskError(msg);
+        return;
+      }
+      await fetchPaperPortfolio();
+      setDeskNotice(`Closed leg ${leg.expiration} ${leg.strike}${leg.right}.`);
+    } catch (err) {
+      setDeskError(err instanceof Error ? err.message : 'Network error closing leg.');
+    }
+  };
+
+  const fetchRollTargetQuote = async (
+    pos: PaperPositionRecord,
+    leg: PaperLegRecord,
+    exp: string,
+    strikeStr: string
+  ) => {
+    const strikeNum = Number(strikeStr);
+    if (!exp || !Number.isFinite(strikeNum) || strikeNum <= 0) {
+      setRollError('Enter a valid target expiration and positive strike first.');
+      return;
+    }
+    setRollFetchingQuote(true);
+    setRollError(null);
+    try {
+      const targetSym = `${pos.symbol}_${exp}_${strikeNum}${leg.right}`;
+      const resp = await fetch('/api/marks/refresh', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          symbol: pos.symbol,
+          spot: pos.current_spot,
+          prefer_live: source === 'tastytrade',
+          live_only: liveOnly,
+          client_secret: clientSecret,
+          refresh_token: refreshToken,
+          legs: [
+            {
+              option_symbol: targetSym,
+              expiration: exp,
+              strike: strikeNum,
+              right: leg.right,
+              current_iv: leg.current_iv > 2.5 ? leg.current_iv / 100.0 : leg.current_iv,
+            },
+          ],
+        }),
+      });
+      if (!resp.ok) {
+        setRollError(await parseErrorDetail(resp, 'Failed to fetch quote for roll target'));
+        setRollQuote(null);
+        return;
+      }
+      const data = await resp.json();
+      const m = data.marks?.[targetSym];
+      if (!m || !Number.isFinite(Number(m.mid))) {
+        setRollError('No quote returned for selected roll contract.');
+        setRollQuote(null);
+        return;
+      }
+      setRollQuote({
+        mid: Number(m.mid),
+        iv: Number(m.iv),
+        delta: Number(m.delta ?? 0),
+        gamma: Number(m.gamma ?? 0),
+        theta: Number(m.theta ?? 0),
+        vega: Number(m.vega ?? 0),
+        dte: Number(m.dte ?? 0),
+        source: String(m.data_source || data.data_source || 'SYNTHETIC'),
+      });
+      setRollNewPrice(Number(m.mid).toFixed(2));
+    } catch (err) {
+      setRollError(err instanceof Error ? err.message : 'Network error fetching roll quote.');
+      setRollQuote(null);
+    } finally {
+      setRollFetchingQuote(false);
+    }
   };
 
   const submitRollLeg = async () => {
     if (!rollingTarget) return;
     const { pos, leg } = rollingTarget;
-    await fetch(`/api/paper/positions/${pos.id}/legs/${leg.id}/close-or-roll`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        close_price: Number(rollCloseFill) || leg.current_price,
-        new_leg: {
-          expiration: rollNewExp,
-          strike: Number(rollNewStrike) || leg.strike,
-          right: leg.right,
-          qty: leg.qty,
-          entry_price: Number(rollNewPrice) || leg.current_price,
-          current_price: Number(rollNewPrice) || leg.current_price,
-          entry_iv: leg.current_iv,
-          delta: leg.delta,
-          gamma: leg.gamma,
-          theta: leg.theta,
-          vega: leg.vega,
-          dte: leg.dte + 7,
-        },
-      }),
-    });
-    setRollingTarget(null);
-    await fetchPaperPortfolio();
+    setRollError(null);
+
+    if (rollCloseFill.trim() === '' || rollNewPrice.trim() === '' || !rollNewExp.trim()) {
+      setRollError('Close fill, target expiration, and new entry fill are all required.');
+      return;
+    }
+    const closeFillNum = Number(rollCloseFill);
+    const newStrikeNum = Number(rollNewStrike);
+    const newPriceNum = Number(rollNewPrice);
+    if (!Number.isFinite(closeFillNum) || closeFillNum < 0) {
+      setRollError('Close leg fill must be a valid non-negative number (0.00 is allowed).');
+      return;
+    }
+    if (!Number.isFinite(newStrikeNum) || newStrikeNum <= 0) {
+      setRollError('New strike must be a positive number.');
+      return;
+    }
+    if (!Number.isFinite(newPriceNum) || newPriceNum < 0) {
+      setRollError('New entry fill must be a valid non-negative number.');
+      return;
+    }
+    if (!rollQuote) {
+      setRollError('Fetch a fresh quote for the target contract before executing the roll.');
+      return;
+    }
+
+    try {
+      const resp = await fetch(`/api/paper/positions/${pos.id}/legs/${leg.id}/close-or-roll`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          close_price: closeFillNum,
+          allow_undefined_risk: rollAllowUndefined,
+          new_leg: {
+            expiration: rollNewExp,
+            strike: newStrikeNum,
+            right: leg.right,
+            qty: leg.qty,
+            entry_price: newPriceNum,
+            current_price: rollQuote.mid,
+            entry_iv: rollQuote.iv,
+            current_iv: rollQuote.iv,
+            delta: rollQuote.delta,
+            gamma: rollQuote.gamma,
+            theta: rollQuote.theta,
+            vega: rollQuote.vega,
+            dte: rollQuote.dte,
+          },
+        }),
+      });
+      if (!resp.ok) {
+        setRollError(await parseErrorDetail(resp, 'Roll rejected by server'));
+        return;
+      }
+      setRollingTarget(null);
+      setRollQuote(null);
+      setRollError(null);
+      setRollAllowUndefined(false);
+      await fetchPaperPortfolio();
+      setDeskNotice(`Rolled leg to ${rollNewExp} ${newStrikeNum}${leg.right}.`);
+    } catch (err) {
+      setRollError(err instanceof Error ? err.message : 'Network error submitting roll.');
+    }
   };
 
   const saveJournal = async (posId: number) => {
-    await fetch(`/api/paper/positions/${posId}/journal`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ notes: journalNotes, tags: journalTags }),
-    });
-    setEditingJournalId(null);
-    await fetchPaperPortfolio();
+    setDeskError(null);
+    try {
+      const resp = await fetch(`/api/paper/positions/${posId}/journal`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ notes: journalNotes, tags: journalTags }),
+      });
+      if (!resp.ok) {
+        setDeskError(await parseErrorDetail(resp, 'Failed to save journal'));
+        return;
+      }
+      setEditingJournalId(null);
+      await fetchPaperPortfolio();
+      setDeskNotice(`Saved journal notes for position #${posId}.`);
+    } catch (err) {
+      setDeskError(err instanceof Error ? err.message : 'Network error saving journal.');
+    }
   };
 
   const deletePosition = async (posId: number) => {
-    await fetch(`/api/paper/positions/${posId}`, { method: 'DELETE' });
-    await fetchPaperPortfolio();
+    setDeskError(null);
+    try {
+      const resp = await fetch(`/api/paper/positions/${posId}`, { method: 'DELETE' });
+      if (!resp.ok) {
+        setDeskError(await parseErrorDetail(resp, `Failed to delete position #${posId}`));
+        return;
+      }
+      await fetchPaperPortfolio();
+      setDeskNotice(`Deleted position #${posId}.`);
+    } catch (err) {
+      setDeskError(err instanceof Error ? err.message : 'Network error deleting position.');
+    }
   };
 
   return (
     <main className="flex-1 overflow-y-auto p-4 space-y-4 bg-[#090d14]">
+      {(deskError || deskNotice) && (
+        <div
+          className={`px-3 py-2 rounded border text-[11px] flex items-center justify-between ${
+            deskError
+              ? 'bg-rose-950/60 border-rose-700/70 text-rose-200'
+              : 'bg-emerald-950/50 border-emerald-700/60 text-emerald-200'
+          }`}
+        >
+          <span>{deskError || deskNotice}</span>
+          <button
+            type="button"
+            onClick={() => {
+              setDeskError(null);
+              setDeskNotice(null);
+            }}
+            className="underline text-[10px] ml-3 cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {/* Portfolio KPI Summary Strip */}
       <div className="flex flex-wrap items-center justify-between gap-3 bg-[#101723] border border-[#1e293b] rounded p-3">
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4 flex-1 font-mono">
@@ -713,7 +963,11 @@ export const PaperTradeDesk: React.FC = () => {
                                       setRollCloseFill(l.current_price.toFixed(2));
                                       setRollNewExp(l.expiration);
                                       setRollNewStrike(String(l.strike));
-                                      setRollNewPrice(l.current_price.toFixed(2));
+                                      setRollNewPrice('');
+                                      setRollQuote(null);
+                                      setRollError(null);
+                                      setRollAllowUndefined(false);
+                                      void fetchRollTargetQuote(pos, l, l.expiration, String(l.strike));
                                     }}
                                     className="px-1.5 py-0.5 rounded bg-[#172133] hover:bg-[#1e293b] border border-[#334155] text-[10px] text-cyan-300 inline-flex items-center gap-1 cursor-pointer"
                                   >
@@ -848,7 +1102,10 @@ export const PaperTradeDesk: React.FC = () => {
                 <input
                   type="date"
                   value={rollNewExp}
-                  onChange={(e) => setRollNewExp(e.target.value)}
+                  onChange={(e) => {
+                    setRollNewExp(e.target.value);
+                    setRollQuote(null);
+                  }}
                   className="w-full h-7 px-2 rounded bg-[#090d14] border border-[#1e293b] font-mono text-[#f8fafc]"
                 />
               </div>
@@ -858,7 +1115,10 @@ export const PaperTradeDesk: React.FC = () => {
                   type="number"
                   step="1"
                   value={rollNewStrike}
-                  onChange={(e) => setRollNewStrike(e.target.value)}
+                  onChange={(e) => {
+                    setRollNewStrike(e.target.value);
+                    setRollQuote(null);
+                  }}
                   className="w-full h-7 px-2 rounded bg-[#090d14] border border-[#1e293b] font-mono text-[#f8fafc]"
                 />
               </div>
@@ -867,6 +1127,7 @@ export const PaperTradeDesk: React.FC = () => {
                 <input
                   type="number"
                   step="0.01"
+                  min="0"
                   value={rollNewPrice}
                   onChange={(e) => setRollNewPrice(e.target.value)}
                   className="w-full h-7 px-2 rounded bg-[#090d14] border border-[#1e293b] font-mono text-[#f8fafc]"
@@ -874,18 +1135,65 @@ export const PaperTradeDesk: React.FC = () => {
               </div>
             </div>
 
+            <div className="flex items-center justify-between gap-2 bg-[#090d14] border border-[#1e293b] rounded p-2 text-[10px] font-mono">
+              {rollQuote ? (
+                <div className="text-slate-300">
+                  Quote ({rollQuote.source}): Mid ${rollQuote.mid.toFixed(2)} · IV {(rollQuote.iv * 100).toFixed(1)}% · DTE {rollQuote.dte.toFixed(1)}d · Δ {rollQuote.delta.toFixed(2)}
+                </div>
+              ) : (
+                <div className="text-amber-300">Fetch fresh target quote to compute DTE, IV &amp; Greeks.</div>
+              )}
+              <button
+                type="button"
+                disabled={rollFetchingQuote}
+                onClick={() =>
+                  fetchRollTargetQuote(
+                    rollingTarget.pos,
+                    rollingTarget.leg,
+                    rollNewExp,
+                    rollNewStrike
+                  )
+                }
+                className="px-2 py-1 rounded bg-[#172133] hover:bg-[#1e293b] border border-[#334155] text-cyan-300 shrink-0 cursor-pointer"
+              >
+                {rollFetchingQuote ? 'Fetching…' : 'Fetch Quote'}
+              </button>
+            </div>
+
+            {rollError && (
+              <div className="p-2 rounded bg-rose-950/60 border border-rose-700 text-rose-200 text-[11px] space-y-1">
+                <div>{rollError}</div>
+                {rollError.toLowerCase().includes('undefined (naked) risk') && (
+                  <label className="flex items-center gap-1.5 text-rose-100 cursor-pointer pt-1">
+                    <input
+                      type="checkbox"
+                      checked={rollAllowUndefined}
+                      onChange={(e) => setRollAllowUndefined(e.target.checked)}
+                      className="accent-rose-500"
+                    />
+                    <span>Confirm roll with undefined residual risk</span>
+                  </label>
+                )}
+              </div>
+            )}
+
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
-                onClick={() => setRollingTarget(null)}
+                onClick={() => {
+                  setRollingTarget(null);
+                  setRollQuote(null);
+                  setRollError(null);
+                }}
                 className="px-3 py-1 rounded border border-[#334155] text-[#94a3b8] cursor-pointer"
               >
                 Cancel
               </button>
               <button
                 type="button"
+                disabled={rollFetchingQuote || !rollQuote}
                 onClick={submitRollLeg}
-                className="px-3 py-1 rounded bg-emerald-500 text-slate-950 font-semibold cursor-pointer"
+                className="px-3 py-1 rounded bg-emerald-500 disabled:opacity-40 text-slate-950 font-semibold cursor-pointer"
               >
                 Execute Roll
               </button>

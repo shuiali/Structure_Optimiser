@@ -321,6 +321,9 @@ export interface AppState {
 }
 
 let legCounter = 1;
+let scanRequestSeq = 0;
+let activeScanAbort: AbortController | null = null;
+
 function makeUid(): string {
   legCounter += 1;
   return `leg_${Date.now()}_${legCounter}`;
@@ -406,6 +409,14 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   runScan: async () => {
     const s = get();
+    scanRequestSeq += 1;
+    const reqId = scanRequestSeq;
+    if (activeScanAbort) {
+      activeScanAbort.abort();
+    }
+    const controller = new AbortController();
+    activeScanAbort = controller;
+
     set({ isScanning: true, scanError: null, isPlayingTimeLapse: false });
     try {
       const divParsed =
@@ -416,6 +427,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       const resp = await fetch('/api/scan', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           symbol: s.symbol.trim().toUpperCase() || 'SPY',
           source: s.source,
@@ -439,10 +451,13 @@ export const useAppStore = create<AppState>((set, get) => ({
         }),
       });
       const data = await resp.json();
+      // Ignore stale overlapping scan responses
+      if (reqId !== scanRequestSeq) return;
       if (!resp.ok) {
-        throw new Error(data.detail || 'Surface scan failed');
+        throw new Error(typeof data.detail === 'string' ? data.detail : 'Surface scan failed');
       }
 
+      const nextCandidates: DiscoveredCandidate[] = data.candidates || [];
       set({
         symbol: data.symbol,
         spot: data.spot,
@@ -459,19 +474,32 @@ export const useAppStore = create<AppState>((set, get) => ({
         expirations: data.expirations || [],
         forwardCurve: data.forward_curve || null,
         chain: data.chain || [],
-        candidates: data.candidates || [],
+        candidates: nextCandidates,
         searchCoverage: data.search_coverage || null,
         zoomMinPrice: null,
         zoomMaxPrice: null,
+        ...(nextCandidates.length === 0
+          ? {
+              selectedCandidateId: null,
+              activeName: `No Matching Structures (${data.symbol})`,
+              activeFamily: 'custom',
+              activeLegs: [],
+              minutesForward: 0,
+            }
+          : {}),
       });
 
-      if (data.candidates && data.candidates.length > 0) {
-        get().selectCandidate(data.candidates[0].id);
+      if (nextCandidates.length > 0) {
+        get().selectCandidate(nextCandidates[0].id);
       }
     } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      if (reqId !== scanRequestSeq) return;
       set({ scanError: err instanceof Error ? err.message : String(err) });
     } finally {
-      set({ isScanning: false });
+      if (reqId === scanRequestSeq) {
+        set({ isScanning: false });
+      }
     }
   },
 
@@ -660,12 +688,13 @@ export const useAppStore = create<AppState>((set, get) => ({
   refreshActiveMarks: async () => {
     const s = get();
     if (s.activeLegs.length === 0) return;
+    const reqSymbol = s.symbol;
     try {
       const resp = await fetch('/api/marks/refresh', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          symbol: s.symbol,
+          symbol: reqSymbol,
           spot: s.spot,
           prefer_live: s.source === 'tastytrade',
           live_only: s.liveOnly,
@@ -682,23 +711,25 @@ export const useAppStore = create<AppState>((set, get) => ({
       });
       const data = await resp.json();
       if (!resp.ok) {
-        set({ scanError: data.detail || 'Failed to refresh leg marks' });
+        set({
+          scanError:
+            typeof data.detail === 'string' ? data.detail : 'Failed to refresh leg marks',
+        });
         return;
       }
+      // Drop stale response if user switched symbols mid-flight
+      if (get().symbol !== reqSymbol) return;
       const nextDs: DataSourceTag = data.data_source || 'SYNTHETIC';
-      set((state) => ({
-        spot: data.spot ?? state.spot,
-        dataSource: nextDs,
-        fallbackWarning:
-          nextDs === 'MIXED'
-            ? 'Mixed quote provenance: some active legs updated from LIVE DXLink and missing legs filled SYNTHETICally.'
-            : state.fallbackWarning,
-        activeLegs: state.activeLegs.map((l) => {
+      set((state) => {
+        const nextLegs = state.activeLegs.map((l) => {
           const m = data.marks?.[l.symbol];
           if (!m) return l;
-          const ivPct = Number(((m.iv > 2.5 ? m.iv : m.iv * 100)).toFixed(2));
+          const ivPct = Number(((m.iv > 2.5 ? m.iv : m.iv * 100)).toFixed(4));
+          const nextDte =
+            typeof m.dte === 'number' && Number.isFinite(m.dte) ? Math.max(0.0, m.dte) : l.dte;
           return {
             ...l,
+            dte: nextDte,
             bid: m.bid ?? l.bid,
             ask: m.ask ?? l.ask,
             mid: m.mid ?? l.mid,
@@ -711,10 +742,33 @@ export const useAppStore = create<AppState>((set, get) => ({
             one_sided: m.one_sided ?? l.one_sided,
             quote_flags: m.quote_flags ?? l.quote_flags,
           };
-        }),
-      }));
-    } catch {
-      // ignore transient network errors
+        });
+        const enabled = nextLegs.filter((l) => l.enabled && l.qty !== 0);
+        const nextFrontDte =
+          enabled.length > 0 ? Math.max(1 / 1440, Math.min(...enabled.map((l) => l.dte))) : 7.0;
+        return {
+          scanError: null,
+          spot: data.spot ?? state.spot,
+          timeAnchor: data.time_anchor ?? state.timeAnchor,
+          forwardCurve: data.forward_curve ?? state.forwardCurve,
+          dataSource: nextDs,
+          fallbackWarning:
+            nextDs === 'MIXED'
+              ? 'Mixed quote provenance: some active legs updated from LIVE DXLink and missing legs filled SYNTHETICally.'
+              : nextDs === 'LIVE'
+                ? null
+                : state.fallbackWarning,
+          activeLegs: nextLegs,
+          minutesForward: Math.min(state.minutesForward, Math.round(nextFrontDte * 1440)),
+        };
+      });
+    } catch (err) {
+      set({
+        scanError:
+          err instanceof Error
+            ? `Failed to refresh marks: ${err.message}`
+            : 'Failed to refresh marks (network error).',
+      });
     }
   },
 
@@ -734,37 +788,44 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   loadPaperPositionIntoLab: (pos) => {
+    const prev = get();
     const openLegs = pos.legs.filter((l) => l.status === 'OPEN');
     const sourceLegs = openLegs.length > 0 ? openLegs : pos.legs;
+    const sameSymbol = prev.symbol.toUpperCase() === pos.symbol.toUpperCase();
 
     const mapped: ActiveLeg[] = sourceLegs.map((l) => {
-      const ivPct = Number(((l.current_iv > 2.5 ? l.current_iv : l.current_iv * 100)).toFixed(2));
+      const ivPct = Number(((l.current_iv > 2.5 ? l.current_iv : l.current_iv * 100)).toFixed(4));
       return {
         uid: makeUid(),
         enabled: true,
         symbol: l.option_symbol,
         expiration: l.expiration,
-        dte: Math.max(l.dte, 0.25),
+        dte: Math.max(l.dte, 0.0),
         strike: l.strike,
         right: l.right,
         qty: l.qty,
-        bid: Number(Math.max(0.01, l.current_price * 0.98).toFixed(2)),
-        ask: Number((l.current_price * 1.02).toFixed(2)),
+        bid: Number(Math.max(0.0, l.current_price * 0.98).toFixed(2)),
+        ask: Number(Math.max(0.01, l.current_price * 1.02).toFixed(2)),
         mid: l.current_price,
         entryPrice: l.entry_price,
         baseIvPct: ivPct,
         currentIvPct: ivPct,
         ivLocked: false,
-        oi: 500,
-        volume: 150,
+        oi: 0,
+        volume: 0,
+        data_source: 'SYNTHETIC',
+        quote_flags: ['synthetic_placeholder'],
       };
     });
 
+    // Clear incompatible prior-symbol market context so another symbol's curve/dividends/chain never leak
     set({
       activeTab: 'lab',
       selectedCandidateId: null,
-      symbol: pos.symbol,
+      symbol: pos.symbol.toUpperCase(),
       spot: pos.current_spot,
+      spotVolBeta: defaultSpotVolBeta(pos.symbol),
+      betaUserOverridden: false,
       activeName: `${pos.name} (Paper #${pos.id})`,
       activeFamily: pos.family,
       activeLegs: mapped,
@@ -773,6 +834,24 @@ export const useAppStore = create<AppState>((set, get) => ({
       termTiltPct: 0,
       zoomMinPrice: null,
       zoomMaxPrice: null,
+      dataSource: 'SYNTHETIC',
+      fallbackWarning:
+        'Loaded saved paper position with placeholder ±2% bid/ask; refreshing matching forward curve & marks…',
+      ...(sameSymbol
+        ? {}
+        : {
+            forwardCurve: null,
+            chain: [],
+            expirations: [],
+            candidates: [],
+            searchCoverage: null,
+            quoteHygiene: null,
+            contractsLoaded: 0,
+            timeAnchor: null,
+          }),
     });
+
+    // Automatically refresh matching symbol's forward curve, DTE, and quotes
+    void get().refreshActiveMarks();
   },
 }));

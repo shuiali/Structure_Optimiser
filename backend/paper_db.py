@@ -18,11 +18,66 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from .pricing import (
+    RISK_FREE_RATE,
+    OptionContract,
+    black76_greeks_scalar,
+    compute_capital_breakdown,
+    compute_dte,
+    verify_cumulative_defined_risk,
+)
+
 DEFAULT_DB_PATH = Path(__file__).resolve().parent / "paper_trades.sqlite3"
 
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _legs_to_contracts(legs_rows: List[dict], symbol: str) -> List[tuple]:
+    """Converts paper_legs rows/dicts into (OptionContract, qty) tuples for canonical risk checks."""
+    out = []
+    for l in legs_rows:
+        qty = int(l["qty"])
+        if qty == 0:
+            continue
+        price = float(l.get("current_price") if l.get("current_price") is not None else l.get("entry_price", 0.0))
+        iv = float(l.get("current_iv") or l.get("entry_iv") or l.get("iv") or 0.20)
+        if iv > 2.5:
+            iv /= 100.0
+        exp = str(l["expiration"])
+        try:
+            dte = compute_dte(exp)
+        except ValueError:
+            dte = max(float(l.get("dte", 7.0)), 0.0)
+        oc = OptionContract(
+            symbol=str(l.get("option_symbol") or l.get("symbol") or f"{symbol}_{exp}_{l['strike']}{l['right']}"),
+            expiration=exp,
+            dte=dte,
+            strike=float(l["strike"]),
+            right=str(l["right"]).upper(),
+            bid=max(0.0, price),
+            ask=max(0.0, price),
+            mid=max(0.0, price),
+            iv=max(0.01, iv),
+            delta=float(l.get("delta", 0.0)),
+            gamma=float(l.get("gamma", 0.0)),
+            theta=float(l.get("theta", 0.0)),
+            vega=float(l.get("vega", 0.0)),
+        )
+        out.append((oc, qty))
+    return out
+
+
+def _reprice_leg_greeks(spot: float, strike: float, exp: str, right: str, iv: float) -> tuple:
+    """Computes fresh DTE and Black-76 spot-referenced Greeks for a rolled/new paper leg."""
+    dte = compute_dte(exp)
+    T = max(dte, 0.0) / 365.0
+    F = max(0.01, spot * math.exp(RISK_FREE_RATE * T))
+    _, delta, gamma, theta, vega = black76_greeks_scalar(
+        F, strike, dte, max(0.01, iv), right.upper(), RISK_FREE_RATE, dF_dS=math.exp(RISK_FREE_RATE * T)
+    )
+    return dte, round(delta, 4), round(gamma, 5), round(theta, 4), round(vega, 4)
 
 
 class PaperTradeDB:
@@ -32,8 +87,10 @@ class PaperTradeDB:
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path))
+        conn = sqlite3.connect(str(self.db_path), timeout=10.0)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA busy_timeout = 5000;")
         conn.execute("PRAGMA foreign_keys = ON;")
         return conn
 
@@ -107,22 +164,49 @@ class PaperTradeDB:
             raise ValueError("Cannot open a paper position with zero legs.")
 
         entry_spot = float(payload["entry_spot"])
+        raw_cur_spot = payload.get("current_spot")
+        current_spot = float(raw_cur_spot) if raw_cur_spot is not None else entry_spot
+
+        sym = str(payload.get("symbol", "SPY")).upper()
+        allow_undef = bool(payload.get("allow_undefined_risk", False))
+        contracts = _legs_to_contracts(legs_in, sym)
+        is_defined, _ = verify_cumulative_defined_risk(contracts)
+        cap_bd = compute_capital_breakdown(contracts, current_spot)
+        if not is_defined and not allow_undef:
+            if payload.get("capital_bpr") is None:
+                raise ValueError(
+                    "Undefined-risk position cannot be saved without explicit allow_undefined_risk and finite capital_bpr."
+                )
+
         entry_debit = sum(float(l["entry_price"]) * int(l["qty"]) * 100.0 for l in legs_in)
         if "entry_debit" in payload and payload["entry_debit"] is not None:
             entry_debit = float(payload["entry_debit"])
 
         unrealized = sum(
-            (float(l.get("current_price", l["entry_price"])) - float(l["entry_price"]))
+            (
+                float(l["current_price"] if l.get("current_price") is not None else l["entry_price"])
+                - float(l["entry_price"])
+            )
             * int(l["qty"])
             * 100.0
             for l in legs_in
         )
-        capital_bpr = max(float(payload.get("capital_bpr", abs(entry_debit) or 100.0)), 50.0)
-        audit_str = (
-            json.dumps(payload["audit"])
+        raw_bpr = payload.get("capital_bpr")
+        if raw_bpr is not None:
+            capital_bpr = max(float(raw_bpr), 50.0)
+        elif cap_bd.capital is not None:
+            capital_bpr = max(float(cap_bd.capital), 50.0)
+        else:
+            raise ValueError("Cannot determine finite capital_bpr for undefined-risk position.")
+
+        audit_obj = (
+            dict(payload["audit"])
             if isinstance(payload.get("audit"), dict)
-            else str(payload.get("audit_json", "{}"))
+            else {}
         )
+        if not is_defined:
+            audit_obj["undefined_risk_acknowledged"] = True
+        audit_str = json.dumps(audit_obj) if audit_obj else str(payload.get("audit_json", "{}"))
 
         with self._connect() as conn:
             cur = conn.execute(
@@ -136,11 +220,11 @@ class PaperTradeDB:
                 """,
                 (
                     payload.get("name", "Custom Structure"),
-                    str(payload.get("symbol", "SPY")).upper(),
+                    sym,
                     payload.get("family", "custom"),
                     now,
                     entry_spot,
-                    float(payload.get("current_spot", entry_spot)),
+                    current_spot,
                     round(entry_debit, 2),
                     round(capital_bpr, 2),
                     round(unrealized, 2),
@@ -157,18 +241,26 @@ class PaperTradeDB:
             for l in legs_in:
                 qty = int(l["qty"])
                 ep = float(l["entry_price"])
-                cp = float(l.get("current_price", ep))
-                e_iv = float(l.get("entry_iv", l.get("iv", 18.0)))
+                cp = float(l["current_price"] if l.get("current_price") is not None else ep)
+                raw_eiv = l.get("entry_iv") if l.get("entry_iv") is not None else l.get("iv")
+                e_iv = float(raw_eiv if raw_eiv is not None else 0.18)
                 if e_iv > 2.5:
                     e_iv = e_iv / 100.0
-                c_iv = float(l.get("current_iv", e_iv))
+                raw_civ = l.get("current_iv") if l.get("current_iv") is not None else e_iv
+                c_iv = float(raw_civ)
                 if c_iv > 2.5:
                     c_iv = c_iv / 100.0
                 delta = float(l.get("delta", 0.0))
                 gamma = float(l.get("gamma", 0.0))
                 theta = float(l.get("theta", 0.0))
                 vega = float(l.get("vega", 0.0))
-                dte = float(l.get("dte", 7.0))
+                if l.get("dte") is not None:
+                    dte = float(l["dte"])
+                else:
+                    try:
+                        dte = compute_dte(l["expiration"])
+                    except ValueError:
+                        dte = 7.0
 
                 net_d += delta * qty * 100.0
                 net_g += gamma * qty * 100.0
@@ -317,11 +409,14 @@ class PaperTradeDB:
     ) -> dict:
         now = _utc_now_iso()
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
             pos_row = conn.execute(
                 "SELECT * FROM paper_positions WHERE id = ?", (position_id,)
             ).fetchone()
             if not pos_row:
                 raise KeyError(f"Paper position {position_id} not found.")
+            if pos_row["status"] != "OPEN":
+                return self._hydrate_position(conn, pos_row)
 
             legs = conn.execute(
                 "SELECT * FROM paper_legs WHERE position_id = ?", (position_id,)
@@ -401,19 +496,27 @@ class PaperTradeDB:
         leg_id: int,
         close_price: Optional[float] = None,
         new_leg: Optional[dict] = None,
+        allow_undefined_risk: bool = False,
     ) -> dict:
         """
-        Closes a single open leg (crystallizing its realized P&L onto the position)
+        Atomically closes a single open leg (crystallizing its realized P&L onto the position)
         and optionally adds a replacement leg (for rolling front shorts).
-        If all legs become CLOSED and no new leg is added, marks the position CLOSED.
+          - Recomputes new_leg DTE & Black-76 Greeks server-side from expiration & spot.
+          - Validates residual portfolio defined-risk atomically; blocks closes/rolls that leave
+            a naked/undefined-risk residual unless `allow_undefined_risk=True` is explicitly passed.
+          - Recomputes `capital_bpr` and `entry_debit` for the remaining open legs.
+          - If all legs become CLOSED and no new leg is added, marks the position CLOSED.
         """
         now = _utc_now_iso()
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
             pos = conn.execute(
                 "SELECT * FROM paper_positions WHERE id = ?", (position_id,)
             ).fetchone()
             if not pos:
                 raise KeyError(f"Paper position {position_id} not found.")
+            if pos["status"] != "OPEN":
+                raise ValueError(f"Position {position_id} is already CLOSED.")
 
             leg = conn.execute(
                 "SELECT * FROM paper_legs WHERE id = ? AND position_id = ?",
@@ -425,6 +528,8 @@ class PaperTradeDB:
                 raise ValueError(f"Leg {leg_id} is already CLOSED.")
 
             fill = float(close_price) if close_price is not None else float(leg["current_price"])
+            if not math.isfinite(fill) or fill < 0.0:
+                raise ValueError(f"Invalid close_price: {close_price!r}")
             leg_realized = (fill - float(leg["entry_price"])) * int(leg["qty"]) * 100.0
 
             conn.execute(
@@ -438,10 +543,31 @@ class PaperTradeDB:
 
             if new_leg:
                 ep = float(new_leg["entry_price"])
-                cp = float(new_leg.get("current_price", ep))
-                e_iv = float(new_leg.get("entry_iv", new_leg.get("iv", 0.18)))
+                cp_raw = new_leg.get("current_price")
+                cp = float(cp_raw) if cp_raw is not None else ep
+                raw_iv = new_leg.get("entry_iv")
+                if raw_iv is None:
+                    raw_iv = new_leg.get("current_iv")
+                if raw_iv is None:
+                    raw_iv = new_leg.get("iv")
+                if raw_iv is None:
+                    raise ValueError("Rolled leg requires an explicit quote/implied volatility.")
+                e_iv = float(raw_iv)
                 if e_iv > 2.5:
                     e_iv /= 100.0
+                if not math.isfinite(e_iv) or e_iv <= 0.0:
+                    raise ValueError(f"Invalid implied volatility for rolled leg: {raw_iv!r}")
+
+                new_exp = str(new_leg["expiration"])
+                new_strike = float(new_leg["strike"])
+                new_right = str(new_leg["right"]).upper()
+                new_qty = int(new_leg["qty"])
+                if new_qty == 0:
+                    raise ValueError("Rolled leg quantity must be non-zero.")
+
+                calc_dte, calc_delta, calc_gamma, calc_theta, calc_vega = _reprice_leg_greeks(
+                    float(pos["current_spot"]), new_strike, new_exp, new_right, e_iv
+                )
                 conn.execute(
                     """
                     INSERT INTO paper_legs (
@@ -452,20 +578,20 @@ class PaperTradeDB:
                     """,
                     (
                         position_id,
-                        new_leg.get("option_symbol") or new_leg.get("symbol") or f"{pos['symbol']}_{new_leg['expiration']}_{new_leg['strike']}{new_leg['right']}",
-                        new_leg["expiration"],
-                        float(new_leg["strike"]),
-                        str(new_leg["right"]).upper(),
-                        int(new_leg["qty"]),
+                        new_leg.get("option_symbol") or new_leg.get("symbol") or f"{pos['symbol']}_{new_exp}_{new_strike:g}{new_right}",
+                        new_exp,
+                        new_strike,
+                        new_right,
+                        new_qty,
                         round(ep, 4),
                         round(cp, 4),
                         round(e_iv, 5),
                         round(e_iv, 5),
-                        float(new_leg.get("delta", 0.0)),
-                        float(new_leg.get("gamma", 0.0)),
-                        float(new_leg.get("theta", 0.0)),
-                        float(new_leg.get("vega", 0.0)),
-                        float(new_leg.get("dte", 14.0)),
+                        calc_delta,
+                        calc_gamma,
+                        calc_theta,
+                        calc_vega,
+                        round(calc_dte, 4),
                     ),
                 )
 
@@ -473,6 +599,35 @@ class PaperTradeDB:
                 "SELECT * FROM paper_legs WHERE position_id = ? AND status = 'OPEN'",
                 (position_id,),
             ).fetchall()
+
+            new_bpr = float(pos["capital_bpr"])
+            new_entry_debit = float(pos["entry_debit"])
+            audit_obj = {}
+            try:
+                audit_obj = json.loads(pos["audit_json"] or "{}")
+            except Exception:
+                audit_obj = {}
+
+            if open_legs:
+                open_dicts = [dict(ol) for ol in open_legs]
+                res_contracts = _legs_to_contracts(open_dicts, str(pos["symbol"]))
+                is_def, def_diag = verify_cumulative_defined_risk(res_contracts)
+                if not is_def and not allow_undefined_risk:
+                    bad = next((d for d in def_diag if not d["ok"]), None)
+                    bad_txt = f" at/after {bad['expiration']}" if bad else ""
+                    raise ValueError(
+                        f"Risk check blocked operation: residual position would have undefined (naked) risk{bad_txt}. "
+                        "Pass allow_undefined_risk=true to explicitly confirm."
+                    )
+                res_bd = compute_capital_breakdown(res_contracts, float(pos["current_spot"]))
+                if res_bd.is_defined_risk and res_bd.capital is not None:
+                    new_bpr = float(res_bd.capital)
+                    audit_obj["undefined_risk_residual"] = False
+                else:
+                    audit_obj["undefined_risk_residual"] = True
+                new_entry_debit = sum(float(ol["entry_price"]) * int(ol["qty"]) * 100.0 for ol in open_legs)
+            else:
+                new_entry_debit = 0.0
 
             new_realized = float(pos["realized_pnl"]) + leg_realized
             new_unrealized = sum(
@@ -485,10 +640,20 @@ class PaperTradeDB:
             conn.execute(
                 """
                 UPDATE paper_positions
-                SET realized_pnl = ?, unrealized_pnl = ?, status = ?, closed_at = COALESCE(closed_at, ?)
+                SET realized_pnl = ?, unrealized_pnl = ?, entry_debit = ?, capital_bpr = ?,
+                    audit_json = ?, status = ?, closed_at = COALESCE(closed_at, ?)
                 WHERE id = ?
                 """,
-                (round(new_realized, 2), round(new_unrealized, 2), new_status, closed_at, position_id),
+                (
+                    round(new_realized, 2),
+                    round(new_unrealized, 2),
+                    round(new_entry_debit, 2),
+                    round(new_bpr, 2),
+                    json.dumps(audit_obj),
+                    new_status,
+                    closed_at,
+                    position_id,
+                ),
             )
 
             net_d = sum(float(ol["delta"]) * int(ol["qty"]) * 100.0 for ol in open_legs)
@@ -530,11 +695,14 @@ class PaperTradeDB:
     ) -> dict:
         now = _utc_now_iso()
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
             pos = conn.execute(
                 "SELECT * FROM paper_positions WHERE id = ?", (position_id,)
             ).fetchone()
             if not pos:
                 raise KeyError(f"Paper position {position_id} not found.")
+            if pos["status"] == "CLOSED":
+                return self._hydrate_position(conn, pos)
 
             open_legs = conn.execute(
                 "SELECT * FROM paper_legs WHERE position_id = ? AND status = 'OPEN'",

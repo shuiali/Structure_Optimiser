@@ -30,6 +30,7 @@ from .pricing import (
     default_spot_vol_beta,
     market_anchor,
 )
+from .synthetic_feed import generate_synthetic_chain
 from .tastytrade_feed import (
     HAS_TASTYTRADE,
     fetch_live_or_synthetic_marks,
@@ -97,6 +98,7 @@ app.add_middleware(
 )
 
 PAPER_DB = PaperTradeDB()
+STATE_LOCK = asyncio.Lock()
 
 STATE: Dict[str, object] = {
     "symbol": "SPY",
@@ -105,6 +107,7 @@ STATE: Dict[str, object] = {
     "curve": None,
     "chain": [],
     "candidates": {},
+    "by_symbol": {},
 }
 
 
@@ -392,27 +395,46 @@ async def api_scan(req: ScanRequest) -> dict:
     )
 
     try:
-        spot, curve, contracts, effective_source, fallback_warn = await load_chain_with_fallback(
-            symbol=sym,
-            source=req.source,
-            min_dte=min_dte,
-            max_dte=max_dte,
-            synthetic_spot=req.synthetic_spot,
-            term_regime=req.term_regime,
-            dividend_amount=req.dividend_amount,
-            client_secret=req.client_secret,
-            refresh_token=req.refresh_token,
-            allow_fallback=False if req.live_only else req.allow_fallback,
-            live_only=req.live_only,
-            hygiene_config=hygiene_cfg,
-        )
+        if req.source == "synthetic" and not req.live_only:
+            spot, curve, contracts, effective_source, fallback_warn = await asyncio.to_thread(
+                lambda: (
+                    *generate_synthetic_chain(
+                        symbol=sym,
+                        spot=req.synthetic_spot,
+                        min_dte=min_dte,
+                        max_dte=max_dte,
+                        term_regime=req.term_regime,
+                        dividend_amount=req.dividend_amount,
+                        hygiene_config=hygiene_cfg,
+                    ),
+                    "synthetic",
+                    None,
+                )
+            )
+        else:
+            spot, curve, contracts, effective_source, fallback_warn = await load_chain_with_fallback(
+                symbol=sym,
+                source=req.source,
+                min_dte=min_dte,
+                max_dte=max_dte,
+                synthetic_spot=req.synthetic_spot,
+                term_regime=req.term_regime,
+                dividend_amount=req.dividend_amount,
+                client_secret=req.client_secret,
+                refresh_token=req.refresh_token,
+                allow_fallback=False if req.live_only else req.allow_fallback,
+                live_only=req.live_only,
+                hygiene_config=hygiene_cfg,
+            )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     by_exp = group_by_exp(contracts)
     beta = req.spot_vol_beta if req.spot_vol_beta is not None else default_spot_vol_beta(sym)
 
-    ranked, coverage_stats = run_discovery_scan(
+    # Offload CPU-bound Stage-1/Stage-2 discovery & MILP solves so event loop stays responsive
+    ranked, coverage_stats = await asyncio.to_thread(
+        run_discovery_scan,
         by_exp=by_exp,
         spot=spot,
         curve=curve,
@@ -430,12 +452,25 @@ async def api_scan(req: ScanRequest) -> dict:
         max_results=36,
     )
 
-    STATE["symbol"] = sym
-    STATE["spot"] = spot
-    STATE["source"] = effective_source
-    STATE["curve"] = curve
-    STATE["chain"] = contracts
-    STATE["candidates"] = {r["id"]: r for r in ranked}
+    sym_snapshot = {
+        "symbol": sym,
+        "spot": spot,
+        "source": effective_source,
+        "curve": curve,
+        "chain": tuple(contracts),
+        "candidates": {r["id"]: r for r in ranked},
+        "time_anchor": market_anchor().isoformat(),
+    }
+    async with STATE_LOCK:
+        STATE["symbol"] = sym
+        STATE["spot"] = spot
+        STATE["source"] = effective_source
+        STATE["curve"] = curve
+        STATE["chain"] = contracts
+        STATE["candidates"] = sym_snapshot["candidates"]
+        by_sym_map = dict(STATE.get("by_symbol") or {})
+        by_sym_map[sym] = sym_snapshot
+        STATE["by_symbol"] = by_sym_map
 
     term_summary = []
     for exp, opts in by_exp.items():
@@ -481,11 +516,27 @@ async def api_scan(req: ScanRequest) -> dict:
 
 @app.post("/api/marks/refresh")
 async def api_refresh_active_legs(req: RefreshActiveLegsRequest) -> dict:
-    fallback_spot = req.spot if req.spot > 0 else float(STATE.get("spot") or 704.0)
+    sym = req.symbol.upper()
+    async with STATE_LOCK:
+        sym_ctx = (STATE.get("by_symbol") or {}).get(sym)
+
+    if req.spot > 0:
+        fallback_spot = float(req.spot)
+    elif sym_ctx is not None and float(sym_ctx.get("spot", 0.0)) > 0:
+        fallback_spot = float(sym_ctx["spot"])
+    elif req.prefer_live or req.live_only:
+        fallback_spot = 0.0
+    else:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Explicit spot or prior scan context for {sym} is required to refresh marks (refusing cross-symbol fallback).",
+        )
+
+    leg_specs = [l.model_dump() for l in req.legs]
     try:
         spot, marks, src = await fetch_live_or_synthetic_marks(
-            symbol=req.symbol,
-            option_specs=[l.model_dump() for l in req.legs],
+            symbol=sym,
+            option_specs=leg_specs,
             fallback_spot=fallback_spot,
             prefer_live=req.prefer_live,
             client_secret=req.client_secret,
@@ -494,11 +545,29 @@ async def api_refresh_active_legs(req: RefreshActiveLegsRequest) -> dict:
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    # Rebuild / refresh a matching forward curve for this symbol & spot so client valuation stays coherent
+    if sym_ctx is not None and sym_ctx.get("curve") is not None and abs(float(sym_ctx["spot"]) - spot) < 1e-6:
+        refreshed_curve = sym_ctx["curve"]
+    else:
+        dtes = [float(m.get("dte", 7.0)) for m in marks.values()]
+        min_d = max(0.0, min(dtes) - 1.0) if dtes else 0.0
+        max_d = max(14.0, max(dtes) + 2.0) if dtes else 45.0
+        _, refreshed_curve, _ = await asyncio.to_thread(
+            generate_synthetic_chain,
+            symbol=sym,
+            spot=spot,
+            min_dte=min_d,
+            max_dte=max_d,
+        )
+
     return {
-        "symbol": req.symbol.upper(),
+        "symbol": sym,
         "spot": round(spot, 2),
         "source_used": src,
         "data_source": src,
+        "time_anchor": market_anchor().isoformat(),
+        "forward_curve": refreshed_curve.to_dict(),
         "leg_provenance": {k: v.get("data_source", src) for k, v in marks.items()},
         "marks": marks,
     }
@@ -562,17 +631,22 @@ async def api_mtm_all_positions(req: MarkToMarketRequest) -> dict:
     listing = PAPER_DB.list_positions(status="OPEN")
     by_sym: Dict[str, List[dict]] = {}
     for p in listing["positions"]:
-        by_sym.setdefault(p["symbol"], []).append(p)
+        by_sym.setdefault(p["symbol"].upper(), []).append(p)
+
+    # Never apply a single scalar synthetic_spot across a multi-symbol portfolio!
+    multi_symbol = len(by_sym) > 1
+    synth_spots = req.synthetic_spots or {}
 
     for sym, pos_list in by_sym.items():
         specs: List[dict] = []
         for p in pos_list:
             specs.extend([l for l in p["legs"] if l["status"] == "OPEN"])
-        fallback_spot = (
-            req.synthetic_spot
-            if req.synthetic_spot > 0
-            else float(pos_list[0]["current_spot"])
-        )
+        if sym in synth_spots:
+            fallback_spot = float(synth_spots[sym])
+        elif not multi_symbol and req.synthetic_spot > 0:
+            fallback_spot = float(req.synthetic_spot)
+        else:
+            fallback_spot = float(pos_list[0]["current_spot"])
         try:
             spot, marks, _ = await fetch_live_or_synthetic_marks(
                 symbol=sym,
@@ -607,8 +681,11 @@ async def api_close_or_roll_leg(pos_id: int, leg_id: int, req: CloseOrRollLegReq
             leg_id,
             close_price=req.close_price,
             new_leg=req.new_leg.model_dump() if req.new_leg is not None else None,
+            allow_undefined_risk=req.allow_undefined_risk,
         )
-    except (KeyError, ValueError) as exc:
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
@@ -645,23 +722,40 @@ async def ws_mtm_stream(ws: WebSocket) -> None:
     try:
         while True:
             msg = await ws.receive_json()
-            interval = max(3.0, float(msg.get("interval_sec", 10.0)))
+            interval = max(3.0, min(300.0, float(msg.get("interval_sec", 10.0))))
             prefer_live = bool(msg.get("prefer_live", False))
+            live_only = bool(msg.get("live_only", False))
+            client_secret = str(msg.get("client_secret", ""))
+            refresh_token = str(msg.get("refresh_token", ""))
             listing = PAPER_DB.list_positions(status="OPEN")
+            errors: List[str] = []
             for p in listing["positions"]:
                 open_legs = [l for l in p["legs"] if l["status"] == "OPEN"]
-                spot, marks, _ = await fetch_live_or_synthetic_marks(
-                    symbol=p["symbol"],
-                    option_specs=open_legs,
-                    fallback_spot=float(p["current_spot"]),
-                    prefer_live=prefer_live,
-                )
-                PAPER_DB.mark_to_market(p["id"], spot, marks, record_snapshot=False)
-            await ws.send_json(PAPER_DB.list_positions())
+                try:
+                    spot, marks, _ = await fetch_live_or_synthetic_marks(
+                        symbol=p["symbol"],
+                        option_specs=open_legs,
+                        fallback_spot=float(p["current_spot"]),
+                        prefer_live=prefer_live,
+                        client_secret=client_secret,
+                        refresh_token=refresh_token,
+                        live_only=live_only,
+                    )
+                    PAPER_DB.mark_to_market(p["id"], spot, marks, record_snapshot=False)
+                except Exception as exc:
+                    errors.append(f"{p['symbol']} (#{p['id']}): {exc}")
+            payload = PAPER_DB.list_positions()
+            if errors:
+                payload["errors"] = errors
+            await ws.send_json(payload)
             await asyncio.sleep(interval)
     except WebSocketDisconnect:
         return
-    except Exception:
+    except Exception as exc:
+        try:
+            await ws.send_json({"error": str(exc)})
+        except Exception:
+            pass
         return
 
 
