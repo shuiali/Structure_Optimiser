@@ -27,6 +27,8 @@ export interface MilpSolverRunStatus {
   hit_time_limit: boolean;
   solve_ms: number;
   found_feasible: boolean;
+  accepted?: boolean;
+  is_surrogate_relaxation?: boolean;
 }
 
 export interface SearchCoverageStats {
@@ -41,11 +43,16 @@ export interface SearchCoverageStats {
     optimal: number;
     time_limit: number;
     infeasible: number;
+    accepted?: number;
+    rejected_gap?: number;
+    is_surrogate_relaxation?: boolean;
     max_mip_gap: number | null;
     hit_time_limit: boolean;
   };
   perturbation_stats: {
     seeds: number;
+    seeds_visited?: number;
+    per_seed_evaluated?: Record<string, number>;
     evaluated: number;
     accepted: number;
   };

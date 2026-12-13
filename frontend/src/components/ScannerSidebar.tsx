@@ -45,6 +45,19 @@ const REASON_LABELS: Record<string, string> = {
   audit_fail: 'Audit Fail',
 };
 
+export function filterByEligibility(
+  candidates: DiscoveredCandidate[],
+  eligibilityFilter: 'all' | 'qualified' | 'warn',
+): DiscoveredCandidate[] {
+  if (eligibilityFilter === 'qualified') {
+    return candidates.filter((c) => c.eligibility === 'QUALIFIED');
+  }
+  if (eligibilityFilter === 'warn') {
+    return candidates.filter((c) => c.eligibility === 'WARN');
+  }
+  return candidates;
+}
+
 function eligibilityTier(c: DiscoveredCandidate): number {
   if (c.eligibility === 'QUALIFIED') return 0;
   if (c.eligibility === 'WARN') return 1;
@@ -55,7 +68,7 @@ function eligibilityTier(c: DiscoveredCandidate): number {
 }
 
 function balancedComposite(c: DiscoveredCandidate): number {
-  const cap = Math.max(c.capital, 50);
+  const cap = Math.max(c.capital ?? 0, 50);
   const rob = c.robust_atm_buffer_pct ?? 0;
   const sym = c.symmetric_atm_buffer_pct ?? 0;
   const evRoc = Math.max(-15, Math.min(25, ((c.physical_ev ?? c.ev) / cap) * 100));
@@ -76,16 +89,13 @@ export const ScannerSidebar: React.FC = () => {
     selectCandidate,
   } = useAppStore();
 
-  const [onlyQualified, setOnlyQualified] = useState(false);
+  const [eligibilityFilter, setEligibilityFilter] = useState<'all' | 'qualified' | 'warn'>('all');
   const [onlyPareto, setOnlyPareto] = useState(false);
   const [familyFilter, setFamilyFilter] = useState<string>('all');
   const [coverageOpen, setCoverageOpen] = useState(false);
 
   const filtered = useMemo(() => {
-    let list = [...candidates];
-    if (onlyQualified) {
-      list = list.filter((c) => c.eligibility === 'QUALIFIED' || c.audit?.overall === 'PASS');
-    }
+    let list = filterByEligibility([...candidates], eligibilityFilter);
     if (onlyPareto) {
       list = list.filter((c) => Boolean(c.pareto_optimal));
     }
@@ -99,8 +109,8 @@ export const ScannerSidebar: React.FC = () => {
       const tierDiff = eligibilityTier(a) - eligibilityTier(b);
       if (tierDiff !== 0) return tierDiff;
 
-      const capA = Math.max(a.capital, 50);
-      const capB = Math.max(b.capital, 50);
+      const capA = Math.max(a.capital ?? 0, 50);
+      const capB = Math.max(b.capital ?? 0, 50);
       const robA = a.robust_atm_buffer_pct ?? 0;
       const robB = b.robust_atm_buffer_pct ?? 0;
       const symA = a.symmetric_atm_buffer_pct ?? 0;
@@ -144,7 +154,7 @@ export const ScannerSidebar: React.FC = () => {
     });
 
     return list;
-  }, [candidates, onlyQualified, onlyPareto, familyFilter, rankMode]);
+  }, [candidates, eligibilityFilter, onlyPareto, familyFilter, rankMode]);
 
   if (sidebarCollapsed) {
     return (
@@ -209,14 +219,27 @@ export const ScannerSidebar: React.FC = () => {
         <div className="flex flex-wrap gap-1">
           <button
             type="button"
-            onClick={() => setOnlyQualified((v) => !v)}
+            onClick={() =>
+              setEligibilityFilter((v) => (v === 'qualified' ? 'all' : 'qualified'))
+            }
             className={`px-2 py-0.5 rounded text-[10px] font-medium border transition cursor-pointer ${
-              onlyQualified
+              eligibilityFilter === 'qualified'
                 ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
                 : 'bg-[#090d14] text-[#94a3b8] border-[#1e293b] hover:text-[#f8fafc]'
             }`}
           >
             Qualified
+          </button>
+          <button
+            type="button"
+            onClick={() => setEligibilityFilter((v) => (v === 'warn' ? 'all' : 'warn'))}
+            className={`px-2 py-0.5 rounded text-[10px] font-medium border transition cursor-pointer ${
+              eligibilityFilter === 'warn'
+                ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                : 'bg-[#090d14] text-[#94a3b8] border-[#1e293b] hover:text-[#f8fafc]'
+            }`}
+          >
+            Warn
           </button>
           <button
             type="button"
@@ -282,8 +305,11 @@ export const ScannerSidebar: React.FC = () => {
                   <span>Gen: {searchCoverage.candidates_generated}</span>
                   <span>
                     MILP: {searchCoverage.milp_summary.optimal} OPT /{' '}
-                    {searchCoverage.milp_summary.time_limit} TL /{' '}
-                    {searchCoverage.milp_summary.infeasible} INF
+                    {searchCoverage.milp_summary.time_limit} TL
+                    {(searchCoverage.milp_summary.rejected_gap ?? 0) > 0
+                      ? ` / ${searchCoverage.milp_summary.rejected_gap} GAP-REJ`
+                      : ''}{' '}
+                    / {searchCoverage.milp_summary.infeasible} INF
                   </span>
                   <span>
                     Beam: +{searchCoverage.perturbation_stats.accepted}/
@@ -403,7 +429,11 @@ export const ScannerSidebar: React.FC = () => {
                     </span>
                   </div>
                   <div className="flex items-center gap-2">
-                    <span className="text-[#f8fafc]">${c.capital.toFixed(0)}</span>
+                    <span className="text-[#f8fafc]">
+                      {c.capital != null && Number.isFinite(c.capital)
+                        ? `$${c.capital.toFixed(0)}`
+                        : 'Undef'}
+                    </span>
                     <span className={c.pop >= 65 ? 'text-emerald-400 font-semibold' : 'text-amber-300 font-semibold'}>
                       {c.pop.toFixed(0)}% POP
                     </span>
@@ -441,8 +471,12 @@ export const ScannerSidebar: React.FC = () => {
                       </span>
                     </span>
                   </div>
-                  <span className="text-rose-300/90" title="5% Tail Conditional Value at Risk (Expected Shortfall)">
-                    ES5%: -${Math.abs(es5).toFixed(0)}
+                  <span
+                    className={es5 >= 0 ? 'text-emerald-300/90' : 'text-rose-300/90'}
+                    title="5% Tail Conditional Value at Risk (Expected Shortfall)"
+                  >
+                    ES5%: {es5 >= 0 ? '+$' : '-$'}
+                    {Math.abs(es5).toFixed(0)}
                   </span>
                 </div>
 

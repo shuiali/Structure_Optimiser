@@ -27,6 +27,7 @@ from .pricing import (
     evaluate_candidate,
     forward_variance_conserved_iv,
     norm_pdf,
+    resolve_reference_atm_iv_and_drift,
     verify_cumulative_defined_risk,
 )
 
@@ -87,6 +88,8 @@ def new_search_diagnostics(expirations_loaded: int = 0) -> dict:
             "narrow_sym_buffer": 0,
             "negative_ev": 0,
             "vol_fragile": 0,
+            "zv_vomma_threshold": 0,
+            "milp_gap_exceeded": 0,
             "audit_fail": 0,
             "capital_exceeded": 0,
             "naked_risk": 0,
@@ -98,13 +101,17 @@ def new_search_diagnostics(expirations_loaded: int = 0) -> dict:
             "optimal": 0,
             "time_limit": 0,
             "infeasible": 0,
+            "accepted": 0,
+            "rejected_gap": 0,
             "max_mip_gap": None,
             "hit_time_limit": False,
         },
         "perturbation_stats": {
             "seeds": 0,
+            "seeds_visited": 0,
             "evaluated": 0,
             "accepted": 0,
+            "per_seed_evaluated": {},
         },
         "eligibility_counts": {
             "qualified": 0,
@@ -190,9 +197,9 @@ def enrich_and_classify_candidate(
             if mapped not in reasons and not (mapped == "atm_core_fail" and "red_atm_core" in reasons):
                 reasons.append(mapped)
 
-    if "red_atm_core" in reasons or "delta_exceeded" in reasons or audit_overall == "FAIL":
+    if "red_atm_core" in reasons or "delta_exceeded" in reasons or "negative_ev" in reasons or audit_overall == "FAIL":
         eligibility = "REJECTED"
-    elif audit_overall == "PASS" and "narrow_sym_buffer" not in reasons:
+    elif audit_overall == "PASS" and "narrow_sym_buffer" not in reasons and phys_ev > 0.0:
         eligibility = "QUALIFIED"
     else:
         eligibility = "WARN"
@@ -550,7 +557,12 @@ def search_custom_3leg(
                                     continue
 
                                 net_theta = sum(c.theta * q for c, q in legs) * 100.0
-                                if net_theta < -10.0:
+                                is_long_vol_mode = (
+                                    robust_policy == "long_vol_convexity"
+                                    or rank_mode == "long_vol_convexity"
+                                )
+                                theta_floor = -65.0 if is_long_vol_mode else -10.0
+                                if net_theta < theta_floor:
                                     _bump_reason(diagnostics, "pruned_counts", "theta_pre_filter")
                                     continue
 
@@ -571,11 +583,19 @@ def search_custom_3leg(
                                 )
                                 tag = f"{prefix} ({int(round(f_dte))}d/{int(round(b_dte))}d)"
                                 width_pct = abs(wing_leg.strike - short_leg.strike) / max(spot, 1.0) * 100.0
-                                score_key = (
-                                    net_wv + abs(net_delta) * 2.5 - min(width_pct, 5.0) * 8.0,
-                                    -net_theta,
-                                    float(f_dte),
-                                )
+                                net_volga = sum(c.volga * q for c, q in legs) * 100.0
+                                if is_long_vol_mode:
+                                    score_key = (
+                                        -net_volga * 15.0 + net_wv * 0.5 + abs(net_delta) * 2.5 - min(width_pct, 5.0) * 6.0,
+                                        -net_theta * 0.1,
+                                        float(f_dte),
+                                    )
+                                else:
+                                    score_key = (
+                                        net_wv + abs(net_delta) * 2.5 - min(width_pct, 5.0) * 8.0,
+                                        -net_theta,
+                                        float(f_dte),
+                                    )
                                 stage1_seeds.append((score_key, tag, legs))
 
     stage1_seeds.sort(key=lambda x: x[0])
@@ -944,6 +964,8 @@ def search_zero_vega_convexity(
     diagnostics: Optional[dict] = None,
     min_sym_buffer_pct: float = 2.0,
     rank_mode: str = "balanced",
+    max_wvega_pct_cap: float = 12.0,
+    min_volga: float = 0.0,
 ) -> List[dict]:
     """
     Dedicated generator targeting:
@@ -1074,7 +1096,16 @@ def search_zero_vega_convexity(
         min_sym_buffer_pct=min_sym_buffer_pct,
         diagnostics=diagnostics,
     )
-    return rank_candidates(evaluated, sort_mode=rank_mode)[:10]
+    # Enforce explicit displayed Stage-2 Zero-Vega / Positive-Vomma thresholds before emitting ZV-Vomma label
+    verified: List[dict] = []
+    for cand in evaluated:
+        cap = max(float(cand.get("capital", 0.0)), 50.0)
+        wvega_lim = max(15.0, (max_wvega_pct_cap / 100.0) * cap)
+        if float(cand.get("net_volga", 0.0)) > min_volga and abs(float(cand.get("net_wvega", 0.0))) <= wvega_lim:
+            verified.append(cand)
+        else:
+            _bump_reason(diagnostics, "rejected_by_reason", "zv_vomma_threshold")
+    return rank_candidates(verified, sort_mode=rank_mode)[:10]
 
 
 # =============================================================================
@@ -1108,22 +1139,20 @@ def _select_milp_windows(
     else:
         _add("Primary", list(viable))
 
-    # Short front window (3-7d + 10-21d + 25-60d)
+    # Short front window (3-7d paired with 25-60d back leg for tight MIP convergence)
     short_f = [e for e in viable if 3.0 <= by_exp[e][0].dte <= 7.5]
-    mid_pool = [e for e in viable if 10.0 <= by_exp[e][0].dte <= 24.0]
     back_pool = [e for e in viable if 25.0 <= by_exp[e][0].dte <= 60.0] or viable[-1:]
     if short_f and back_pool:
-        picks = [short_f[-1]] + ([mid_pool[0]] if mid_pool else []) + [back_pool[-1]]
-        _add("Short", picks)
+        _add("Short", [short_f[-1], back_pool[-1]])
 
-    # Swing front window (10-21d paired with 25-60d)
+    # Swing front window (10-21d paired with 25-60d back leg)
     swing_f = [e for e in viable if 10.0 <= by_exp[e][0].dte <= 21.5]
     if swing_f:
         f_exp = swing_f[0]
         f_dte = by_exp[f_exp][0].dte
         b_cands = [e for e in viable if by_exp[e][0].dte >= max(25.0, f_dte + 5.0)]
         if b_cands:
-            _add("Swing", [f_exp, b_cands[len(b_cands) // 2], b_cands[-1]] if len(b_cands) >= 2 else [f_exp, b_cands[-1]])
+            _add("Swing", [f_exp, b_cands[-1]])
 
     # Monthly front window (21-35d paired with >=35d back leg)
     monthly_f = [e for e in viable if 21.0 <= by_exp[e][0].dte <= 35.5]
@@ -1160,42 +1189,52 @@ def search_milp_structures(
     diagnostics: Optional[dict] = None,
     min_sym_buffer_pct: float = 2.0,
     rank_mode: str = "balanced",
+    max_accepted_mip_gap: float = 0.05,
+    time_limit_sec: float = 1.5,
 ) -> List[dict]:
     """
     Free-Form Multi-Window MILP Discovery Engine (Stage 1 Linear Surrogate -> Stage 2 Nonlinear):
       - Exact cumulative per-expiration defined-risk constraints
       - Strict neutral delta <= +-5.0 per 100 shares (|r_del| <= 0.05)
       - Hard linear constraints forcing PnL_k >= 0 on the 3 central scenarios nearest S0
-      - Configurable per-leg quantity cap up to 3 (or 2 under tight max_cap)
-      - Full solver diagnostics (status, mip_gap, hit_time_limit)
+      - Stage-2 aligned spot_vol_beta, forward-variance conserved IV, +-3*sigma_phys scenario span
+      - Configurable per-leg quantity cap up to 10 (max_cap enforced by net-debit/loss constraints)
+      - Supports 2..max_legs structures and mode-aware theta floor for long_vol_convexity
+      - Enforces max_accepted_mip_gap so high-gap time-limit incumbents are never silently promoted
     """
     exps = list(by_exp.keys())
     if not exps:
         return []
 
-    q_max = max(1, min(3, int(max_leg_qty)))
-    if max_cap > 0 and max_cap < 1500.0:
-        q_max = min(q_max, 2)
+    q_max = max(1, min(10, int(max_leg_qty)))
+    is_long_vol = robust_policy == "long_vol_convexity" or rank_mode == "long_vol_convexity"
 
     exp_windows = _select_milp_windows(exps, by_exp, hold_days)
-    target_call_deltas = [0.54, 0.46, 0.36, 0.26, 0.16, 0.10]
-    target_put_deltas = [-0.54, -0.46, -0.36, -0.26, -0.16, -0.10]
+    target_call_deltas_2exp = [0.55, 0.42, 0.30, 0.18, 0.10, 0.06]
+    target_put_deltas_2exp = [-0.55, -0.42, -0.30, -0.18, -0.10, -0.06]
+    target_call_deltas_3exp = [0.50, 0.34, 0.20, 0.10]
+    target_put_deltas_3exp = [-0.50, -0.34, -0.20, -0.10]
 
     proposals: List[Tuple[str, str, List[Tuple[OptionContract, int]]]] = []
     seen_sigs: set = set()
     delta_limit = NEUTRAL_DELTA_LIMITS["milp"]
 
+    if diagnostics is not None:
+        diagnostics["milp_summary"]["is_surrogate_relaxation"] = True
+
     for win_idx, (win_label, chosen_exps_sorted) in enumerate(exp_windows):
         pool: List[OptionContract] = []
         seen_syms = set()
+        t_calls = target_call_deltas_3exp if len(chosen_exps_sorted) >= 3 else target_call_deltas_2exp
+        t_puts = target_put_deltas_3exp if len(chosen_exps_sorted) >= 3 else target_put_deltas_2exp
         for e in chosen_exps_sorted:
             opts = by_exp[e]
-            for td in target_call_deltas:
+            for td in t_calls:
                 c = nearest_by_delta(opts, "C", td)
                 if c and c.symbol not in seen_syms:
                     seen_syms.add(c.symbol)
                     pool.append(c)
-            for td in target_put_deltas:
+            for td in t_puts:
                 p = nearest_by_delta(opts, "P", td)
                 if p and p.symbol not in seen_syms:
                     seen_syms.add(p.symbol)
@@ -1209,19 +1248,18 @@ def search_milp_structures(
         eval_days = min(max(hold_days, 0.05), front_dte)
 
         front_pool = min(pool, key=lambda c: c.dte)
-        front_curve_iv = (
-            curve.by_exp[front_pool.expiration].atm_iv
-            if front_pool.expiration in curve.by_exp and curve.by_exp[front_pool.expiration].atm_iv > 1e-6
-            else min(pool, key=lambda c: abs(c.strike - spot)).iv
+        sigma_ref, rn_drift = resolve_reference_atm_iv_and_drift(
+            [(front_pool, 1)], spot, curve, eval_days
         )
-        sigma_ref = max(0.10, min(0.65, front_curve_iv))
-        T_eval = max(eval_days, 0.25) / 365.0
-        sd_move = spot * sigma_ref * math.sqrt(T_eval)
+        sigma_phys = max(0.05, min(1.00, sigma_ref * max(0.25, float(rv_iv_ratio))))
+        T_eval = max(eval_days, 0.05) / 365.0
+        sd_move = spot * sigma_phys * math.sqrt(T_eval)
+        r = curve.risk_free_rate
 
-        K_scen = 25
-        S_scen = np.linspace(max(1.0, spot - 2.2 * sd_move), spot + 2.2 * sd_move, K_scen)
-        z = (np.log(S_scen / spot) + 0.5 * sigma_ref * sigma_ref * T_eval) / (
-            sigma_ref * math.sqrt(T_eval)
+        K_scen = 17
+        S_scen = np.linspace(max(1.0, spot - 3.0 * sd_move), spot + 3.0 * sd_move, K_scen)
+        z = (np.log(S_scen / spot) - (rn_drift - 0.5 * sigma_phys * sigma_phys) * T_eval) / (
+            sigma_phys * math.sqrt(T_eval)
         )
         probs = norm_pdf(z) / S_scen
         probs /= np.sum(probs)
@@ -1229,10 +1267,9 @@ def search_milp_structures(
         M_buy = np.zeros((K_scen, N))
         M_sell = np.zeros((K_scen, N))
         iv_shock_diff_per_unit = np.zeros(N)
-        r = curve.risk_free_rate
+        rel_move = (S_scen - spot) / spot
 
         S_atm_arr = np.array([spot], dtype=float)
-        front_pool = min(pool, key=lambda c: c.dte)
         front_atm_iv = (
             curve.by_exp[front_pool.expiration].atm_iv
             if front_pool.expiration in curve.by_exp
@@ -1255,7 +1292,8 @@ def search_milp_structures(
                 eval_days,
                 back_atm_iv=back_atm_iv,
             )
-            sig_vec = np.full(K_scen, float(np.clip(base_iv, 0.03, 2.0)))
+            term_mult = math.sqrt(30.0 / max(rem_dte, 5.0)) if rem_dte > 1e-6 else 0.0
+            sig_vec = np.clip(base_iv + beta * rel_move * term_mult, 0.03, 2.0)
             is_c = np.full(K_scen, c.right == "C", dtype=bool)
             fut_p = black76_price_vec(
                 F_scen, np.full(K_scen, c.strike), np.full(K_scen, rem_T), sig_vec, is_c, r
@@ -1272,10 +1310,10 @@ def search_milp_structures(
             F_atm = curve.project_forward(c.expiration, S_atm_arr, eval_days)
             is_c1 = np.array([c.right == "C"], dtype=bool)
             p_up = black76_price_vec(
-                F_atm, np.array([c.strike]), np.array([rem_T]), np.array([min(2.0, c.iv + 0.02)]), is_c1, r
+                F_atm, np.array([c.strike]), np.array([rem_T]), np.array([min(2.0, base_iv + 0.02)]), is_c1, r
             )[0]
             p_dn = black76_price_vec(
-                F_atm, np.array([c.strike]), np.array([rem_T]), np.array([max(0.02, c.iv - 0.02)]), is_c1, r
+                F_atm, np.array([c.strike]), np.array([rem_T]), np.array([max(0.02, base_iv - 0.02)]), is_c1, r
             )[0]
             iv_shock_diff_per_unit[i] = (p_up - p_dn) * 100.0
 
@@ -1361,12 +1399,12 @@ def search_milp_structures(
                 row_lb.extend([-np.inf, 0.0, -np.inf, 0.0, -np.inf])
                 row_ub.extend([0.0, np.inf, 0.0, np.inf, 1.0])
 
-            # 2. Active legs between 3 and max_legs
+            # 2. Active legs between 2 and max_legs (allows 2-leg calendars/diagonals/verticals)
             r_legs = np.zeros(n_vars)
             r_legs[idx_zb] = 1.0
             r_legs[idx_zs] = 1.0
             rows.append(r_legs)
-            row_lb.append(3.0)
+            row_lb.append(2.0)
             row_ub.append(float(max_legs))
 
             # 3. At least 1 short leg and 1 long leg
@@ -1438,8 +1476,13 @@ def search_milp_structures(
                 r_wvg[i], r_wvg[N + i] = wv, -wv
 
             gam_lim = max(0.03, 1.5 * max_gam_unit)
+            if is_long_vol:
+                cap_ref = max_cap if max_cap > 0 else 3000.0
+                theta_lb = -max(0.25, (0.01 * cap_ref) / 100.0)
+            else:
+                theta_lb = 0.002
             rows.extend([r_del, r_gam, r_tht, r_wvg])
-            row_lb.extend([-0.05, -gam_lim, 0.002, -wvega_lim])
+            row_lb.extend([-0.05, -gam_lim, theta_lb, -wvega_lim])
             row_ub.extend([0.05, gam_lim, np.inf, wvega_lim])
 
             # Diversity cuts across prior profiles in this window
@@ -1453,7 +1496,7 @@ def search_milp_structures(
                     row_lb.append(-np.inf)
                     row_ub.append(float(max(1, len(sup) - 2)))
 
-            # 7. Linearized +-2% IV-shock span epigraph
+            # 7. Linearized +-2% IV-shock span epigraph (around forward-conserved base_iv)
             r_vp = np.zeros(n_vars)
             r_vm = np.zeros(n_vars)
             r_vp[idx_qp] = iv_shock_diff_per_unit
@@ -1507,12 +1550,13 @@ def search_milp_structures(
 
             A = np.vstack(rows)
             t_solve0 = time.perf_counter()
+            solver_opts = {"time_limit": float(max(0.05, time_limit_sec)), "mip_rel_gap": 0.04}
             sol = milp(
                 c=c_obj,
                 integrality=integrality,
                 bounds=Bounds(lb, ub),
                 constraints=LinearConstraint(A, row_lb, row_ub),
-                options={"time_limit": 0.45, "mip_rel_gap": 0.025},
+                options=solver_opts,
             )
             # If the strict +$0.50 center floor is infeasible (e.g. flat beta=0 regime), relax to >= 0.0
             if sol.status == 2:
@@ -1523,7 +1567,7 @@ def search_milp_structures(
                     integrality=integrality,
                     bounds=Bounds(lb, ub),
                     constraints=LinearConstraint(A, row_lb, row_ub),
-                    options={"time_limit": 0.45, "mip_rel_gap": 0.025},
+                    options=solver_opts,
                 )
             solve_ms = round((time.perf_counter() - t_solve0) * 1000.0, 1)
 
@@ -1532,6 +1576,13 @@ def search_milp_structures(
             raw_gap = getattr(sol, "mip_gap", None)
             mip_gap = float(raw_gap) if raw_gap is not None and math.isfinite(float(raw_gap)) else None
             hit_tl = status_code == 1
+            gap_acceptable = (
+                sol.x is not None
+                and (
+                    status_str == "OPTIMAL"
+                    or (mip_gap is not None and mip_gap <= float(max_accepted_mip_gap) + 1e-12)
+                )
+            )
 
             if diagnostics is not None:
                 entry = {
@@ -1543,6 +1594,8 @@ def search_milp_structures(
                     "hit_time_limit": hit_tl,
                     "solve_ms": solve_ms,
                     "found_feasible": sol.x is not None,
+                    "accepted": bool(gap_acceptable),
+                    "is_surrogate_relaxation": True,
                 }
                 diagnostics["milp_status"].append(entry)
                 ms = diagnostics["milp_summary"]
@@ -1557,8 +1610,13 @@ def search_milp_structures(
                 if mip_gap is not None:
                     prev_g = ms.get("max_mip_gap")
                     ms["max_mip_gap"] = round(max(prev_g, mip_gap), 5) if prev_g is not None else round(mip_gap, 5)
+                if gap_acceptable:
+                    ms["accepted"] = int(ms.get("accepted", 0)) + 1
+                elif sol.x is not None:
+                    ms["rejected_gap"] = int(ms.get("rejected_gap", 0)) + 1
+                    _bump_reason(diagnostics, "pruned_counts", "milp_gap_exceeded")
 
-            if sol.x is not None:
+            if gap_acceptable and sol.x is not None:
                 qp = np.round(sol.x[idx_qp]).astype(int)
                 qm = np.round(sol.x[idx_qm]).astype(int)
                 net_q = qp - qm
@@ -1645,9 +1703,14 @@ def run_local_perturbation_beam_search(
         ps = diagnostics["perturbation_stats"]
         ps["seeds"] = int(ps.get("seeds", 0)) + len(top_seeds)
 
-    neighbor_proposals: List[Tuple[str, str, List[Tuple[OptionContract, int]], dict]] = []
+    # Collect deterministic candidate neighbors per seed so round-robin selection never starves later seeds
+    per_seed_proposals: List[List[Tuple[str, str, List[Tuple[OptionContract, int]], dict, Tuple[Tuple[str, int], ...], str]]] = []
 
-    for seed in top_seeds:
+    for seed_idx, seed in enumerate(top_seeds):
+        seed_bucket: List[Tuple[str, str, List[Tuple[OptionContract, int]], dict, Tuple[Tuple[str, int], ...], str]] = []
+        seed_seen: set = set()
+        seed_key = str(seed.get("id") or f"seed_{seed_idx}")
+
         raw_legs = seed.get("_raw_legs")
         if not raw_legs:
             resolved = []
@@ -1657,6 +1720,7 @@ def run_local_perturbation_beam_search(
                     resolved.append((oc, int(ld["qty"])))
             raw_legs = resolved
         if len(raw_legs) < 2:
+            per_seed_proposals.append(seed_bucket)
             continue
 
         family = str(seed.get("family", "custom"))
@@ -1668,7 +1732,7 @@ def run_local_perturbation_beam_search(
             arr = chain_sorted.get((c.expiration, c.right), [])
             k_pos = next((idx for idx, o in enumerate(arr) if o.symbol == c.symbol), None)
             if k_pos is not None:
-                for step in (-2, -1, 1, 2):
+                for step in (-1, 1, -2, 2):
                     npos = k_pos + step
                     if 0 <= npos < len(arr):
                         cand_c = arr[npos]
@@ -1680,7 +1744,7 @@ def run_local_perturbation_beam_search(
                         if "Double Diagonal" in seed.get("name", "") and len(merged) != 4:
                             continue
                         sig = canonical_legs_signature(merged)
-                        if not sig or sig in seen:
+                        if not sig or sig in seen or sig in seed_seen:
                             continue
                         nd = abs(sum(x.delta * qq for x, qq in merged) * 100.0)
                         if nd > delta_limit:
@@ -1688,10 +1752,10 @@ def run_local_perturbation_beam_search(
                         is_def, _ = verify_cumulative_defined_risk(merged)
                         if not is_def:
                             continue
-                        seen.add(sig)
+                        seed_seen.add(sig)
                         base_name = seed["name"]
                         tag = base_name if base_name.endswith("·Beam") else f"{base_name} ·Beam"
-                        neighbor_proposals.append((tag, family, merged, seed))
+                        seed_bucket.append((tag, family, merged, seed, sig, seed_key))
 
             # Shift back expirations (+-1 cycle) strictly after front expiration
             e_pos = exp_idx_map.get(c.expiration)
@@ -1714,7 +1778,7 @@ def run_local_perturbation_beam_search(
                         if "Double Diagonal" in seed.get("name", "") and len(merged) != 4:
                             continue
                         sig = canonical_legs_signature(merged)
-                        if not sig or sig in seen:
+                        if not sig or sig in seen or sig in seed_seen:
                             continue
                         nd = abs(sum(x.delta * qq for x, qq in merged) * 100.0)
                         if nd > delta_limit:
@@ -1722,7 +1786,7 @@ def run_local_perturbation_beam_search(
                         is_def, _ = verify_cumulative_defined_risk(merged)
                         if not is_def:
                             continue
-                        seen.add(sig)
+                        seed_seen.add(sig)
                         dtes_u = sorted(list({int(round(x.dte)) for x, _ in merged}))
                         d_lbl = "/".join(f"{d}d" for d in dtes_u)
                         n_exps_mut = len({x.expiration for x, _ in merged})
@@ -1735,11 +1799,34 @@ def run_local_perturbation_beam_search(
                             suffix = base_name.split("-Exp ", 1)[1]
                             base_name = f"MILP {n_exps_mut}-Exp {suffix}"
                         tag = f"{base_name} ({d_lbl}) ·Beam"
-                        neighbor_proposals.append((tag, family, merged, seed))
+                        seed_bucket.append((tag, family, merged, seed, sig, seed_key))
 
-    # Prioritize neighbors matching the top seeds first, bounded for runtime
+        per_seed_proposals.append(seed_bucket)
+
+    # Round-robin selection across seeds up to max_neighbors so every seed gets fair coverage
+    selected_proposals: List[Tuple[str, str, List[Tuple[OptionContract, int]], dict, str]] = []
+    cursors = [0] * len(per_seed_proposals)
+    while len(selected_proposals) < max_neighbors:
+        progressed = False
+        for s_idx, bucket in enumerate(per_seed_proposals):
+            while cursors[s_idx] < len(bucket):
+                tag, family, merged, parent, sig, seed_key = bucket[cursors[s_idx]]
+                cursors[s_idx] += 1
+                if sig in seen:
+                    continue
+                seen.add(sig)
+                selected_proposals.append((tag, family, merged, parent, seed_key))
+                progressed = True
+                break
+            if len(selected_proposals) >= max_neighbors:
+                break
+        if not progressed:
+            break
+
     accepted: List[dict] = []
-    for tag, family, legs, parent in neighbor_proposals[:max_neighbors]:
+    per_seed_eval_counts: Dict[str, int] = {}
+    for tag, family, legs, parent, seed_key in selected_proposals:
+        per_seed_eval_counts[seed_key] = per_seed_eval_counts.get(seed_key, 0) + 1
         delta_limit = NEUTRAL_DELTA_LIMITS.get(family, 8.0)
         res = evaluate_candidate(
             name=tag,
@@ -1782,6 +1869,14 @@ def run_local_perturbation_beam_search(
                     diagnostics["perturbation_stats"].get("accepted", 0)
                 ) + 1
 
+    if diagnostics is not None:
+        ps = diagnostics["perturbation_stats"]
+        existing_per_seed = dict(ps.get("per_seed_evaluated") or {})
+        for k, cnt in per_seed_eval_counts.items():
+            existing_per_seed[k] = int(existing_per_seed.get(k, 0)) + cnt
+        ps["per_seed_evaluated"] = existing_per_seed
+        ps["seeds_visited"] = len(existing_per_seed)
+
     return accepted
 
 
@@ -1805,6 +1900,7 @@ def run_discovery_scan(
     min_sym_buffer_pct: float = 2.0,
     enable_beam_search: bool = True,
     max_results: int = 36,
+    qualified_only: bool = False,
 ) -> Tuple[List[dict], dict]:
     """
     Executes Stage-1 discovery across selected engines, Stage-2 canonical nonlinear repricing,
@@ -1937,6 +2033,8 @@ def run_discovery_scan(
                 dedup_by_sig[sig] = bh
 
     pool = list(dedup_by_sig.values())
+    if qualified_only:
+        pool = [r for r in pool if r.get("eligibility") == "QUALIFIED"]
     mark_pareto_front(pool)
     ranked = rank_candidates(pool, sort_mode=rank_mode)[:max_results]
 

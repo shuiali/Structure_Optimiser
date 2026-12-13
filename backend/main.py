@@ -185,6 +185,7 @@ class ScanRequest(_StrictModel):
     max_quote_age_sec: float = Field(default=300.0, gt=0.0, le=86_400.0)
     rv_iv_ratio: float = Field(default=1.0, gt=0.0, le=5.0)
     robust_policy: Literal["iv_robust", "long_vol_convexity"] = "iv_robust"
+    qualified_only: bool = False
 
     @field_validator("symbol")
     @classmethod
@@ -450,6 +451,7 @@ async def api_scan(req: ScanRequest) -> dict:
         min_sym_buffer_pct=req.min_sym_buffer_pct,
         enable_beam_search=req.enable_beam_search,
         max_results=36,
+        qualified_only=req.qualified_only,
     )
 
     sym_snapshot = {
