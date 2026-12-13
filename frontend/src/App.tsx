@@ -33,6 +33,8 @@ export const App: React.FC = () => {
     useRealisticSlippage,
     pricingMode,
     applyBetaAtExpiry,
+    rvIvRatio,
+    robustPolicy,
     timeAnchor,
     zoomMinPrice,
     zoomMaxPrice,
@@ -85,6 +87,9 @@ export const App: React.FC = () => {
       useRealisticSlippage,
       pricingMode,
       applyBetaAtExpiry,
+      rvIvRatio,
+      robustPolicy,
+      symbol,
       timeAnchorIso: timeAnchor,
     }),
     [
@@ -98,6 +103,9 @@ export const App: React.FC = () => {
       useRealisticSlippage,
       pricingMode,
       applyBetaAtExpiry,
+      rvIvRatio,
+      robustPolicy,
+      symbol,
       timeAnchor,
     ]
   );
@@ -149,7 +157,7 @@ export const App: React.FC = () => {
         spot,
         c.name,
         c.family,
-        `${c.audit.pass_count}/6 ${c.audit.overall}`,
+        `${c.audit.pass_count}/${c.audit.gates?.length ?? 7} ${c.audit.overall}`,
         c.capital,
         c.net_debit,
         c.pop,
@@ -245,27 +253,46 @@ export const App: React.FC = () => {
                     </span>
                   </span>
 
-                  <span>
-                    <span className="text-[#94a3b8] font-sans mr-1">Win%:</span>
+                  <span title="Modelled POP under configured RV/IV return distribution (not verified historical win rate)">
+                    <span className="text-[#94a3b8] font-sans mr-1">Model POP:</span>
                     <span
                       className={`font-bold ${
-                        bundle.pop >= 68 ? 'text-emerald-400' : 'text-amber-300'
+                        bundle.modelledPop >= 68 ? 'text-emerald-400' : 'text-amber-300'
                       }`}
                     >
-                      {bundle.pop.toFixed(1)}%
+                      {bundle.modelledPop.toFixed(1)}%
                     </span>
                   </span>
 
-                  <span>
-                    <span className="text-[#94a3b8] font-sans mr-1">EV:</span>
+                  <span
+                    title={`Physical EV (RV/IV=${rvIvRatio.toFixed(2)}): $${bundle.physicalEv.toFixed(2)} | Fair EV (RV=IV): $${bundle.fairEvRn.toFixed(2)} | Tail ES(5%): $${bundle.expectedShortfall5Pct.toFixed(0)}`}
+                  >
+                    <span className="text-[#94a3b8] font-sans mr-1">Model EV:</span>
                     <span
                       className={`font-bold ${
-                        bundle.ev >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                        bundle.physicalEv >= 0 ? 'text-emerald-400' : 'text-rose-400'
                       }`}
                     >
-                      {bundle.ev >= 0 ? '+' : '-'}${Math.abs(bundle.ev).toFixed(0)} (
+                      {bundle.physicalEv >= 0 ? '+' : '-'}${Math.abs(bundle.physicalEv).toFixed(0)} (
                       {bundle.rocEv >= 0 ? '+' : ''}
                       {bundle.rocEv.toFixed(1)}%)
+                    </span>
+                  </span>
+
+                  <span
+                    title={`Smaller side ATM buffer: min(-${bundle.downsideBufferPct.toFixed(1)}%, +${bundle.upsideBufferPct.toFixed(1)}%) | Robust intersection: ${bundle.robustAtmBufferPct.toFixed(1)}%`}
+                  >
+                    <span className="text-[#94a3b8] font-sans mr-1">SymBuf:</span>
+                    <span
+                      className={`font-semibold ${
+                        bundle.symmetricAtmBufferPct >= 1.25
+                          ? 'text-cyan-300'
+                          : bundle.symmetricAtmBufferPct > 0
+                            ? 'text-amber-300'
+                            : 'text-rose-400'
+                      }`}
+                    >
+                      {bundle.symmetricAtmBufferPct.toFixed(1)}%
                     </span>
                   </span>
 
@@ -281,7 +308,9 @@ export const App: React.FC = () => {
                     <span className="text-slate-200">
                       {bundle.breakevens.length > 0
                         ? bundle.breakevens.map((b) => `$${b.toFixed(1)}`).join(' / ')
-                        : '—'}
+                        : bundle.lowerCensored || bundle.upperCensored
+                          ? 'OPEN'
+                          : '—'}
                     </span>
                   </span>
 
@@ -338,8 +367,8 @@ export const App: React.FC = () => {
               </div>
             </div>
 
-            {/* 6-Gate Automated Truth Audit Strip */}
-            <TruthAuditBar audit={bundle.audit} />
+            {/* 7-Gate Automated Truth Audit & Scenario Matrix Strip */}
+            <TruthAuditBar audit={bundle.audit} bundle={bundle} rvIvRatio={rvIvRatio} />
 
             {/* Hero 60 FPS Payoff & Greek Chart Canvas */}
             <PayoffChartCanvas

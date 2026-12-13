@@ -46,6 +46,8 @@ export const TimeAndVolControls: React.FC<Props> = ({ frontDte }) => {
     globalIvOffsetPct,
     spotVolBeta,
     termTiltPct,
+    rvIvRatio,
+    robustPolicy,
     setField,
     resetAllLegIvs,
   } = useAppStore();
@@ -249,6 +251,87 @@ export const TimeAndVolControls: React.FC<Props> = ({ frontDte }) => {
             <RotateCcw className="w-3 h-3" aria-hidden="true" />
             <span>Reset IV</span>
           </button>
+        </div>
+      </div>
+
+      {/* Row 3: Physical Vol Assumption (RV/IV) & Research Policy Mode */}
+      <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-center pt-1.5 border-t border-[#1e293b]/60 text-[11px]">
+        <div className="md:col-span-6 flex items-center gap-2">
+          <span
+            className="text-[#94a3b8] shrink-0"
+            title="Modelled physical volatility ratio RV/IV used for modelled POP & Physical EV (1.00 = strict RV=IV risk-neutral baseline)"
+          >
+            Model RV/IV:
+          </span>
+          <input
+            aria-label="Physical realized to implied volatility ratio"
+            type="range"
+            min={0.5}
+            max={1.5}
+            step={0.05}
+            value={rvIvRatio}
+            onChange={(e) => setField('rvIvRatio', Number(e.target.value))}
+            className="flex-1"
+          />
+          <span className="w-10 text-right font-mono font-semibold text-cyan-300">
+            {rvIvRatio.toFixed(2)}
+          </span>
+          <button
+            type="button"
+            onClick={() => setField('rvIvRatio', 1.0)}
+            className={`px-1.5 py-0.5 rounded border text-[10px] font-mono cursor-pointer ${
+              Math.abs(rvIvRatio - 1.0) < 0.01
+                ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                : 'bg-[#090d14] border-[#1e293b] text-[#94a3b8] hover:text-[#f8fafc]'
+            }`}
+          >
+            1.00 Fair
+          </button>
+          <button
+            type="button"
+            onClick={() => setField('rvIvRatio', 0.85)}
+            className={`px-1.5 py-0.5 rounded border text-[10px] font-mono cursor-pointer ${
+              Math.abs(rvIvRatio - 0.85) < 0.01
+                ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                : 'bg-[#090d14] border-[#1e293b] text-[#94a3b8] hover:text-[#f8fafc]'
+            }`}
+          >
+            0.85 VRP
+          </button>
+        </div>
+
+        <div className="md:col-span-6 flex items-center justify-end gap-2">
+          <span className="text-[#94a3b8] shrink-0">Research Mode:</span>
+          <div
+            role="group"
+            aria-label="Volatility research mode"
+            className="inline-flex items-center bg-[#090d14] border border-[#1e293b] rounded p-0.5 text-[10px]"
+          >
+            <button
+              type="button"
+              onClick={() => setField('robustPolicy', 'iv_robust')}
+              title="Core near-ATM profit survives parallel IV, tenor twist, skew, and spot-vol shocks"
+              className={`px-2 py-0.5 rounded font-medium cursor-pointer ${
+                robustPolicy === 'iv_robust'
+                  ? 'bg-emerald-500/20 text-emerald-300'
+                  : 'text-[#94a3b8] hover:text-[#f8fafc]'
+              }`}
+            >
+              IV-Robust
+            </button>
+            <button
+              type="button"
+              onClick={() => setField('robustPolicy', 'long_vol_convexity')}
+              title="Low weighted vega + positive portfolio Volga + controlled Vanna, inspecting each scenario individually"
+              className={`px-2 py-0.5 rounded font-medium cursor-pointer ${
+                robustPolicy === 'long_vol_convexity'
+                  ? 'bg-purple-500/25 text-purple-300'
+                  : 'text-[#94a3b8] hover:text-[#f8fafc]'
+              }`}
+            >
+              Long-Vol Convexity
+            </button>
+          </div>
         </div>
       </div>
     </section>

@@ -133,8 +133,8 @@ export const SavePaperPositionDrawer: React.FC<DrawerProps> = ({ bundle, onClose
               Stage & Commit Paper Position
             </h2>
             <p className="text-[11px] text-[#94a3b8]">
-              {symbol} @ ${spot.toFixed(2)} · Truth Audit {bundle.audit.pass_count}/6{' '}
-              {bundle.audit.overall}
+              {symbol} @ ${spot.toFixed(2)} · Truth Audit {bundle.audit.pass_count}/
+              {bundle.audit.gates?.length ?? 7} {bundle.audit.overall}
             </p>
           </div>
           <button

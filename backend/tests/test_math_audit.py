@@ -34,6 +34,7 @@ from backend.pricing import (
     RISK_FREE_RATE,
     OptionContract,
     QuoteHygieneConfig,
+    black76_full_greeks_scalar,
     black76_greeks_scalar,
     black76_price_scalar,
     calibrate_chain_black76,
@@ -42,7 +43,9 @@ from backend.pricing import (
     compute_dte,
     effective_decay_days,
     estimate_defined_risk_capital,
+    evaluate_candidate,
     forward_variance_conserved_iv,
+    integrate_distribution_metrics,
     price_structure_grid,
     run_truth_audit,
     validate_and_filter_quotes,
@@ -1147,6 +1150,416 @@ def test_quote_hygiene_mixed_mtm_provenance_live_only_and_cors(monkeypatch):
         headers={"Origin": "https://evil.example.com", "Access-Control-Request-Method": "GET"},
     )
     assert "access-control-allow-origin" not in cors_bad.headers
+
+
+def _to_ts_legs(raw_legs):
+    return [
+        {
+            "uid": f"l_{idx}",
+            "enabled": True,
+            "symbol": c.symbol,
+            "expiration": c.expiration,
+            "dte": c.dte,
+            "strike": c.strike,
+            "right": c.right,
+            "qty": q,
+            "bid": c.bid,
+            "ask": c.ask,
+            "mid": c.mid,
+            "entryPrice": c.mid + (0.30 * max(0.0, (c.ask - c.bid) * 0.5) * (1 if q > 0 else -1)),
+            "baseIvPct": c.iv * 100.0,
+            "currentIvPct": c.iv * 100.0,
+            "ivLocked": False,
+            "oi": c.oi,
+            "volume": c.volume,
+        }
+        for idx, (c, q) in enumerate(raw_legs)
+    ]
+
+
+def test_red_atm_structure_with_remote_green_wing_zero_buffer_and_fail():
+    """
+    Phase 2 Acceptance 1:
+      Synthetic red-ATM structure (deep OTM call debit spread) with PnL(S0) < 0 and a large
+      remote green wing -> symmetric_atm_buffer_pct == 0.0, downside == 0.0, upside == 0.0,
+      robust_atm_buffer_pct == 0.0, and audit.overall == "FAIL" in both Python and TypeScript.
+    """
+    spot, curve, contracts = generate_synthetic_chain(
+        symbol="SPY", spot=704.0, min_dte=5.0, max_dte=21.0, term_regime="normal", dividend_amount=0.0
+    )
+    by_exp = group_by_exp(contracts)
+    exp = list(by_exp.keys())[1]
+    calls = sorted([c for c in by_exp[exp] if c.right == "C"], key=lambda c: c.strike)
+    # OTM call debit spread above spot: +1 720C / -1 730C -> red at spot=704, huge green above ~724
+    c_lo = min(calls, key=lambda c: abs(c.strike - (spot + 16.0)))
+    c_hi = min(calls, key=lambda c: abs(c.strike - (spot + 26.0)))
+    assert c_lo.strike < c_hi.strike
+    red_atm_legs = [(c_lo, 1), (c_hi, -1)]
+
+    cand = evaluate_candidate("Red-ATM Wing", "custom", red_atm_legs, spot, curve, hold_days=3.0, spot_vol_beta=-1.0)
+    assert cand is not None
+    assert cand["pnl_atm"] < 0.0
+    assert cand["max_profit"] > 50.0  # Remote green wing exists
+    assert cand["symmetric_atm_buffer_pct"] == 0.0
+    assert cand["downside_buffer_pct"] == 0.0
+    assert cand["upside_buffer_pct"] == 0.0
+    assert cand["robust_atm_buffer_pct"] == 0.0
+    assert cand["audit"]["overall"] == "FAIL"
+    atm_gate = next(g for g in cand["audit"]["gates"] if g["id"] == "atm_core_buffer")
+    assert atm_gate["status"] == "FAIL"
+
+    root_dir = Path(__file__).resolve().parent.parent.parent
+    ts_module_url = (root_dir / "frontend" / "src" / "math" / "black76.ts").as_uri()
+    payload = json.dumps({"legs": _to_ts_legs(red_atm_legs), "spot": spot, "curve": curve.to_dict()})
+    node_script = f"""
+import {{ computeFullPayoffBundle }} from {json.dumps(ts_module_url)};
+const d = {payload};
+const b = computeFullPayoffBundle(d.legs, {{
+  spot: d.spot, curve: d.curve, daysForward: 3.0, tradingHoursOnly: false,
+  globalIvOffsetPct: 0, spotVolBeta: -1.0, termTiltPct: 0, useRealisticSlippage: true
+}});
+console.log(JSON.stringify(b));
+"""
+    proc = subprocess.run(
+        ["node", "--input-type=module", "-e", node_script],
+        cwd=str(root_dir),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    ts_b = json.loads(proc.stdout.strip())
+    assert ts_b["spotGreeks"]["pnl"] < 0.0
+    assert ts_b["maxProfit"] > 50.0
+    assert ts_b["symmetricAtmBufferPct"] == 0.0
+    assert ts_b["downsideBufferPct"] == 0.0
+    assert ts_b["upsideBufferPct"] == 0.0
+    assert ts_b["robustAtmBufferPct"] == 0.0
+    assert ts_b["audit"]["overall"] == "FAIL"
+
+
+def test_clipped_right_boundary_sets_upper_censored_never_fake_breakeven():
+    """
+    Phase 2 Acceptance 2:
+      Bullish structure remaining profitable past the expanded right boundary ->
+      upper_censored == True, atm_upper_be is None, upper edge NOT reported in breakevens,
+      while finite left breakeven solves to |PnL(lower_be)| < $0.05 in Python and TS.
+    """
+    spot, curve, contracts = generate_synthetic_chain(
+        symbol="SPY", spot=704.0, min_dte=10.0, max_dte=28.0, term_regime="normal", dividend_amount=0.0
+    )
+    by_exp = group_by_exp(contracts)
+    exp = list(by_exp.keys())[0]
+    calls = sorted([c for c in by_exp[exp] if c.right == "C"], key=lambda c: c.strike)
+    # Bull call debit spread ITM (+1 686C / -1 700C) at hold_days=5.0: profitable at spot and stays profitable as S -> +inf
+    c_lo = min(calls, key=lambda c: abs(c.strike - (spot - 18.0)))
+    c_hi = min(calls, key=lambda c: abs(c.strike - (spot - 4.0)))
+    bull_legs = [(c_lo, 1), (c_hi, -1)]
+
+    cand = evaluate_candidate("Bull Vertical", "custom", bull_legs, spot, curve, hold_days=5.0, spot_vol_beta=-1.0)
+    assert cand is not None
+    assert cand["pnl_atm"] > 0.0
+    assert cand["upper_censored"] is True
+    assert cand["atm_upper_be"] is None
+    assert cand["lower_censored"] is False
+    assert cand["atm_lower_be"] is not None
+    assert len(cand["breakevens"]) == 1
+    assert abs(cand["breakevens"][0] - cand["atm_lower_be"]) < 0.05
+
+    # Verify exact root: PnL at lower_be is < $0.05
+    be_pnl = float(
+        price_structure_grid(
+            bull_legs, spot, np.array([cand["breakevens"][0]]), 5.0, curve=curve, spot_vol_beta=-1.0
+        )[0]
+    )
+    assert abs(be_pnl) < 0.05
+
+    root_dir = Path(__file__).resolve().parent.parent.parent
+    ts_module_url = (root_dir / "frontend" / "src" / "math" / "black76.ts").as_uri()
+    payload = json.dumps({"legs": _to_ts_legs(bull_legs), "spot": spot, "curve": curve.to_dict()})
+    node_script = f"""
+import {{ computeFullPayoffBundle, evaluatePositionAtPoint }} from {json.dumps(ts_module_url)};
+const d = {payload};
+const p = {{
+  spot: d.spot, curve: d.curve, daysForward: 5.0, tradingHoursOnly: false,
+  globalIvOffsetPct: 0, spotVolBeta: -1.0, termTiltPct: 0, useRealisticSlippage: true
+}};
+const b = computeFullPayoffBundle(d.legs, p);
+const bePnl = evaluatePositionAtPoint(d.legs, b.breakevens[0], 5.0, p).pnl;
+console.log(JSON.stringify({{ b, bePnl }}));
+"""
+    proc = subprocess.run(
+        ["node", "--input-type=module", "-e", node_script],
+        cwd=str(root_dir),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    res = json.loads(proc.stdout.strip())
+    ts_b = res["b"]
+    assert ts_b["upperCensored"] is True
+    assert ts_b["atmUpperBe"] is None
+    assert ts_b["lowerCensored"] is False
+    assert ts_b["atmLowerBe"] is not None
+    assert len(ts_b["breakevens"]) == 1
+    assert abs(res["bePnl"]) < 0.05
+    assert abs(ts_b["atmLowerBe"] - cand["atm_lower_be"]) < 0.02
+
+
+def test_analytical_greeks_including_volga_and_vanna_vs_finite_differences():
+    """
+    Phase 2 Acceptance 3:
+      Central bump-and-reprice finite differences confirm Delta, Gamma, Theta, Vega, Volga,
+      and Vanna match analytical Black-76 formulas within < 1% in both Python and TypeScript,
+      and Python matches TS within < 0.1%.
+    """
+    import math
+
+    F = 505.25
+    K_call = 525.0
+    K_put = 485.0
+    dte = 21.0
+    T = dte / 365.0
+    sigma = 0.24
+    r = RISK_FREE_RATE
+    carry_rate = 0.032
+    dF_dS = math.exp(carry_rate * T)
+
+    dS = 0.05
+    dF = dS * dF_dS
+    dsig = 0.0005  # 0.05% IV bump
+    dt_days = 1e-3
+
+    for K, right in [(K_call, "C"), (K_put, "P"), (505.0, "C")]:
+        p0, delta, gamma, theta, vega, volga, vanna = black76_full_greeks_scalar(
+            F, K, dte, sigma, right, r, dF_dS=dF_dS, carry_rate=carry_rate
+        )
+        p_up = black76_price_scalar(F + dF, K, T, sigma, right, r)
+        p_dn = black76_price_scalar(F - dF, K, T, sigma, right, r)
+        fd_delta = (p_up - p_dn) / (2.0 * dS)
+        fd_gamma = (p_up - 2.0 * p0 + p_dn) / (dS * dS)
+
+        # Time bump holding spot S fixed: F_dt = F * exp(-carry_rate * dt_yr)
+        dt_yr = dt_days / 365.0
+        p_t_plus = black76_price_scalar(F * math.exp(-carry_rate * dt_yr), K, T - dt_yr, sigma, right, r)
+        p_t_minus = black76_price_scalar(F * math.exp(carry_rate * dt_yr), K, T + dt_yr, sigma, right, r)
+        fd_theta = (p_t_plus - p_t_minus) / (2.0 * dt_days)
+
+        p_v_up = black76_price_scalar(F, K, T, sigma + dsig, right, r)
+        p_v_dn = black76_price_scalar(F, K, T, sigma - dsig, right, r)
+        ds_pct = dsig * 100.0
+        fd_vega = (p_v_up - p_v_dn) / (2.0 * ds_pct)
+        fd_volga = (p_v_up - 2.0 * p0 + p_v_dn) / (ds_pct * ds_pct)
+
+        _, d_v_up, *_ = black76_full_greeks_scalar(F, K, dte, sigma + dsig, right, r, dF_dS, carry_rate)
+        _, d_v_dn, *_ = black76_full_greeks_scalar(F, K, dte, sigma - dsig, right, r, dF_dS, carry_rate)
+        fd_vanna = (d_v_up - d_v_dn) / (2.0 * ds_pct)
+
+        for name_g, ana, fd in [
+            ("delta", delta, fd_delta),
+            ("gamma", gamma, fd_gamma),
+            ("theta", theta, fd_theta),
+            ("vega", vega, fd_vega),
+            ("volga", volga, fd_volga),
+            ("vanna", vanna, fd_vanna),
+        ]:
+            rel_err = abs(ana - fd) / max(abs(fd), 1e-6)
+            assert rel_err < 0.01, f"{K}{right} {name_g}: analytical={ana}, fd={fd}, rel_err={rel_err:.4%}"
+
+    # Verify TypeScript black76GreeksScalar parity with Python
+    root_dir = Path(__file__).resolve().parent.parent.parent
+    ts_module_url = (root_dir / "frontend" / "src" / "math" / "black76.ts").as_uri()
+    node_script = f"""
+import {{ black76GreeksScalar }} from {json.dumps(ts_module_url)};
+const c = black76GreeksScalar({F}, {K_call}, {dte}, {sigma}, 'C', {r}, {dF_dS}, {carry_rate});
+const p = black76GreeksScalar({F}, {K_put}, {dte}, {sigma}, 'P', {r}, {dF_dS}, {carry_rate});
+console.log(JSON.stringify({{ c, p }}));
+"""
+    proc = subprocess.run(
+        ["node", "--input-type=module", "-e", node_script],
+        cwd=str(root_dir),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    ts_out = json.loads(proc.stdout.strip())
+    for key_ts, (K, right) in [("c", (K_call, "C")), ("p", (K_put, "P"))]:
+        p0, d0, g0, t0, v0, vg0, vn0 = black76_full_greeks_scalar(
+            F, K, dte, sigma, right, r, dF_dS=dF_dS, carry_rate=carry_rate
+        )
+        ts_g = ts_out[key_ts]
+        for py_val, ts_val in [
+            (p0, ts_g["price"]),
+            (d0, ts_g["delta"]),
+            (g0, ts_g["gamma"]),
+            (t0, ts_g["theta"]),
+            (v0, ts_g["vega"]),
+            (vg0, ts_g["volga"]),
+            (vn0, ts_g["vanna"]),
+        ]:
+            assert abs(py_val - ts_val) <= max(1e-5, 0.001 * abs(py_val))
+
+
+def test_negative_net_ev_can_never_receive_pass_regardless_of_pop():
+    """
+    Phase 2 Acceptance 4:
+      A high-POP (> 85%) structure whose declared net physical_ev is negative can NEVER
+      receive PASS on expectancy_gate or overall audit in either Python or TypeScript.
+    """
+    spot, curve, contracts = generate_synthetic_chain(
+        symbol="SPY", spot=704.0, min_dte=10.0, max_dte=28.0, term_regime="normal", dividend_amount=0.0
+    )
+    by_exp = group_by_exp(contracts)
+    exp = list(by_exp.keys())[0]
+    puts = sorted([c for c in by_exp[exp] if c.right == "P"], key=lambda c: c.strike)
+    # Wide deep-OTM short put spread near expiry (~90%+ POP) where fair EV minus slippage is negative
+    p_short = min(puts, key=lambda c: abs(c.strike - (spot - 26.0)))
+    p_long = puts[0]
+    assert p_long.strike < p_short.strike
+    high_pop_legs = [(p_short, -1), (p_long, 1)]
+    hold_d = p_short.dte - 0.1
+
+    cand = evaluate_candidate(
+        "High-POP Neg-EV Credit Put", "custom", high_pop_legs, spot, curve, hold_days=hold_d, spot_vol_beta=-1.0, rv_iv_ratio=1.0
+    )
+    assert cand is not None
+    assert cand["modelled_pop"] > 85.0
+    assert cand["physical_ev"] < 0.0
+    ev_gate = next(g for g in cand["audit"]["gates"] if g["id"] == "expectancy_gate")
+    assert ev_gate["status"] == "FAIL"
+    assert cand["audit"]["overall"] == "FAIL"
+
+    # Also test direct audit override with extreme 95% POP and -$1.00 EV in Python & TS
+    audit_neg = run_truth_audit(
+        legs=high_pop_legs,
+        spot=spot,
+        curve=curve,
+        capital=500.0,
+        iv_shock_dollars=10.0,
+        max_profit=50.0,
+        pnl_atm=25.0,
+        buffer_pct=8.0,
+        lower_trigger=spot - 20.0,
+        upper_trigger=None,
+        symmetric_atm_buffer_pct=3.5,
+        robust_atm_buffer_pct=2.0,
+        physical_ev=-1.0,
+        fair_ev_rn=-1.0,
+        expected_shortfall_5pct=-400.0,
+        rv_iv_ratio=1.0,
+    )
+    assert audit_neg["overall"] == "FAIL"
+    assert next(g for g in audit_neg["gates"] if g["id"] == "expectancy_gate")["status"] == "FAIL"
+
+    root_dir = Path(__file__).resolve().parent.parent.parent
+    ts_module_url = (root_dir / "frontend" / "src" / "math" / "black76.ts").as_uri()
+    payload = json.dumps({"legs": _to_ts_legs(high_pop_legs), "spot": spot, "curve": curve.to_dict(), "holdD": hold_d})
+    node_script = f"""
+import {{ computeFullPayoffBundle }} from {json.dumps(ts_module_url)};
+const d = {payload};
+const b = computeFullPayoffBundle(d.legs, {{
+  spot: d.spot, curve: d.curve, daysForward: d.holdD, tradingHoursOnly: false,
+  globalIvOffsetPct: 0, spotVolBeta: -1.0, termTiltPct: 0, useRealisticSlippage: true, rvIvRatio: 1.0
+}});
+console.log(JSON.stringify(b));
+"""
+    proc = subprocess.run(
+        ["node", "--input-type=module", "-e", node_script],
+        cwd=str(root_dir),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    ts_b = json.loads(proc.stdout.strip())
+    assert ts_b["modelledPop"] > 85.0
+    assert ts_b["physicalEv"] < 0.0
+    ts_ev_gate = next(g for g in ts_b["audit"]["gates"] if g["id"] == "expectancy_gate")
+    assert ts_ev_gate["status"] == "FAIL"
+    assert ts_b["audit"]["overall"] == "FAIL"
+
+
+def test_scenario_matrix_robust_intersection_and_quadrature_stability():
+    """
+    Phase 2 Acceptance 5:
+      - Verifies all 10 named scenarios are computed, Python & TS match on scenario ATM P&Ls
+        and robust_atm_buffer_pct, and robust_atm_buffer_pct <= symmetric_atm_buffer_pct.
+      - Verifies Simpson quadrature resolution doubling (N=201 -> N=401) is stable (< $0.25 EV delta).
+    """
+    import math
+
+    spot, curve, contracts = generate_synthetic_chain(
+        symbol="SPY", spot=704.0, min_dte=3.0, max_dte=35.0, term_regime="normal", dividend_amount=0.0
+    )
+    by_exp = group_by_exp(contracts)
+    cands = search_triple_expiration(by_exp, spot, curve, 3.0, -1.0, 0.0, rv_iv_ratio=0.85)
+    assert len(cands) > 0
+    cand = cands[0]
+    raw_legs = cand["_raw_legs"]
+
+    assert len(cand["scenarios"]) == 10
+    expected_ids = {
+        "baseline",
+        "iv_up_3",
+        "iv_dn_3",
+        "twist_front_up",
+        "twist_front_dn",
+        "skew_steepen",
+        "skew_flatten",
+        "spot_dn_vol_up",
+        "spot_up_vol_dn",
+        "exec_cost_stress",
+    }
+    assert {s["id"] for s in cand["scenarios"]} == expected_ids
+    assert cand["robust_atm_buffer_pct"] <= cand["symmetric_atm_buffer_pct"] + 0.02
+
+    # Quadrature resolution doubling check (201 vs 401 points)
+    eval_days = cand["eval_days"]
+    atm_c = min(raw_legs, key=lambda x: abs(x[0].strike - spot))[0]
+    sigma_ref = max(0.08, min(0.75, atm_c.iv))
+    T_eval = max(eval_days, 0.25) / 365.0
+    sd_move = spot * sigma_ref * math.sqrt(T_eval)
+    lo_c = max(0.5, spot - max(spot * 0.08, 4.5 * sd_move))
+    hi_c = spot + max(spot * 0.08, 4.5 * sd_move)
+    g201 = np.linspace(lo_c, hi_c, 201)
+    g401 = np.linspace(lo_c, hi_c, 401)
+    p201 = price_structure_grid(raw_legs, spot, g201, eval_days, curve=curve, spot_vol_beta=-1.0)
+    p401 = price_structure_grid(raw_legs, spot, g401, eval_days, curve=curve, spot_vol_beta=-1.0)
+    m201 = integrate_distribution_metrics(g201, p201, spot, sigma_ref * 0.85, T_eval, cand["green_intervals"])
+    m401 = integrate_distribution_metrics(g401, p401, spot, sigma_ref * 0.85, T_eval, cand["green_intervals"])
+    assert abs(m201["ev"] - m401["ev"]) < 0.25
+    assert abs(m201["expected_shortfall_5pct"] - m401["expected_shortfall_5pct"]) < 1.50
+
+    root_dir = Path(__file__).resolve().parent.parent.parent
+    ts_module_url = (root_dir / "frontend" / "src" / "math" / "black76.ts").as_uri()
+    payload = json.dumps({"legs": _to_ts_legs(raw_legs), "spot": spot, "curve": curve.to_dict()})
+    node_script = f"""
+import {{ computeFullPayoffBundle }} from {json.dumps(ts_module_url)};
+const d = {payload};
+const b = computeFullPayoffBundle(d.legs, {{
+  spot: d.spot, curve: d.curve, daysForward: 3.0, tradingHoursOnly: false,
+  globalIvOffsetPct: 0, spotVolBeta: -1.0, termTiltPct: 0, useRealisticSlippage: true, rvIvRatio: 0.85
+}});
+console.log(JSON.stringify(b));
+"""
+    proc = subprocess.run(
+        ["node", "--input-type=module", "-e", node_script],
+        cwd=str(root_dir),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    ts_b = json.loads(proc.stdout.strip())
+    assert len(ts_b["scenarios"]) == 10
+    assert abs(ts_b["robustAtmBufferPct"] - cand["robust_atm_buffer_pct"]) < 0.10
+    assert abs(ts_b["symmetricAtmBufferPct"] - cand["symmetric_atm_buffer_pct"]) < 0.10
+    assert abs(ts_b["physicalEv"] - cand["physical_ev"]) < 0.25
+    assert abs(ts_b["fairEvRn"] - cand["fair_ev_rn"]) < 0.25
+
+    ts_by_id = {s["id"]: s for s in ts_b["scenarios"]}
+    for py_s in cand["scenarios"]:
+        ts_s = ts_by_id[py_s["id"]]
+        assert abs(py_s["atm_pnl"] - ts_s["atm_pnl"]) < 0.15
+        assert py_s["passes_atm"] == ts_s["passes_atm"]
+
 
 
 

@@ -109,7 +109,7 @@ export const ScannerSidebar: React.FC = () => {
                 : 'bg-[#090d14] text-[#94a3b8] border-[#1e293b] hover:text-[#f8fafc]'
             }`}
           >
-            6/6 Truth Pass
+            7/7 Truth Pass
           </button>
           {[
             { id: 'all', label: 'All' },
@@ -138,8 +138,8 @@ export const ScannerSidebar: React.FC = () => {
       <div className="grid grid-cols-12 px-2.5 py-1.5 border-b border-[#1e293b] bg-[#090d14] text-[10px] font-medium text-[#94a3b8]">
         <div className="col-span-5">Structure</div>
         <div className="col-span-2 text-right">Cap</div>
-        <div className="col-span-2 text-right">Win%</div>
-        <div className="col-span-3 text-right">EV / Buf</div>
+        <div className="col-span-2 text-right">M-POP</div>
+        <div className="col-span-3 text-right">EV / Sym</div>
       </div>
 
       {/* Scannable Candidate Rows */}
@@ -182,7 +182,7 @@ export const ScannerSidebar: React.FC = () => {
                   <div className="flex items-center gap-1.5">
                     <span
                       className={`w-2 h-2 rounded-full shrink-0 ${dotColor}`}
-                      title={`Truth Audit: ${c.audit?.pass_count ?? 6}/6 PASS (${auditStatus})`}
+                      title={`Truth Audit: ${c.audit?.pass_count ?? 7}/${c.audit?.gates?.length ?? 7} PASS (${auditStatus})`}
                     />
                     <span className="text-[11px] font-semibold text-[#f8fafc] truncate">
                       {c.name}
@@ -222,7 +222,9 @@ export const ScannerSidebar: React.FC = () => {
                   >
                     {c.ev >= 0 ? '+' : ''}${c.ev.toFixed(0)}
                   </div>
-                  <div className="text-[10px] text-[#94a3b8]">{c.buffer_pct.toFixed(1)}%</div>
+                  <div className="text-[10px] text-[#94a3b8]">
+                    {(c.symmetric_atm_buffer_pct ?? c.buffer_pct).toFixed(1)}%
+                  </div>
                 </div>
               </button>
             );

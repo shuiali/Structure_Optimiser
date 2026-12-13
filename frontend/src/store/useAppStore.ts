@@ -5,6 +5,7 @@ import {
   ChartPricingMode,
   DataSourceTag,
   ForwardCurveData,
+  RobustPolicy,
   TruthAuditResult,
   defaultSpotVolBeta,
 } from '../math/black76';
@@ -49,7 +50,11 @@ export interface DiscoveredCandidate {
   data_source?: DataSourceTag;
   net_debit: number;
   pop: number;
+  modelled_pop?: number;
   ev: number;
+  physical_ev?: number;
+  fair_ev_rn?: number;
+  expected_shortfall_5pct?: number;
   roc_ev: number;
   max_profit: number;
   worst_grid: number;
@@ -59,6 +64,10 @@ export interface DiscoveredCandidate {
   lower_be: number;
   upper_be: number;
   buffer_pct: number;
+  downside_buffer_pct?: number;
+  upside_buffer_pct?: number;
+  symmetric_atm_buffer_pct?: number;
+  robust_atm_buffer_pct?: number;
   lower_trigger: number | null;
   upper_trigger: number | null;
   iv_shock_span: number;
@@ -66,6 +75,8 @@ export interface DiscoveredCandidate {
   net_gamma: number;
   net_theta: number;
   net_vega: number;
+  net_volga?: number;
+  net_vanna?: number;
   net_wvega: number;
   score: number;
   eval_days: number;
@@ -218,6 +229,8 @@ export interface AppState {
   betaUserOverridden: boolean;
   termTiltPct: number; // -10 to +10
   useRealisticSlippage: boolean;
+  rvIvRatio: number; // 0.50 to 1.50 physical vol ratio (1.00 = strict RV=IV fair value)
+  robustPolicy: RobustPolicy; // 'iv_robust' | 'long_vol_convexity'
 
   // Chart visibility & mode
   chartMode: ChartSubMode;
@@ -301,6 +314,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   betaUserOverridden: false,
   termTiltPct: 0.0,
   useRealisticSlippage: true,
+  rvIvRatio: 1.0,
+  robustPolicy: 'iv_robust',
 
   chartMode: 'pnl_dollar',
   pricingMode: 'realistic',
@@ -358,6 +373,8 @@ export const useAppStore = create<AppState>((set, get) => ({
           balance_wvega: true,
           allow_fallback: !s.liveOnly,
           live_only: s.liveOnly,
+          rv_iv_ratio: s.rvIvRatio,
+          robust_policy: s.robustPolicy,
         }),
       });
       const data = await resp.json();

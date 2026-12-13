@@ -35,6 +35,7 @@ export interface ForwardCurveData {
 
 export type DataSourceTag = 'LIVE' | 'SYNTHETIC' | 'MIXED';
 export type ChartPricingMode = 'realistic' | 'optionstrat';
+export type RobustPolicy = 'iv_robust' | 'long_vol_convexity';
 
 export interface ChainContract {
   symbol: string;
@@ -50,6 +51,8 @@ export interface ChainContract {
   gamma: number;
   theta: number;
   vega: number;
+  volga?: number;
+  vanna?: number;
   weighted_vega: number;
   oi: number;
   volume: number;
@@ -112,7 +115,63 @@ export interface PointGreeks {
   gamma: number;
   theta: number;
   vega: number;
+  volga: number;
+  vanna: number;
   weightedVega: number;
+}
+
+export interface GreenInterval {
+  lower: number | null;
+  upper: number | null;
+  lower_censored: boolean;
+  upper_censored: boolean;
+  contains_spot: boolean;
+}
+
+export interface AtmProfitGeometry {
+  atm_profitable: boolean;
+  atm_pnl: number;
+  lower_be: number | null;
+  upper_be: number | null;
+  lower_censored: boolean;
+  upper_censored: boolean;
+  lower_bound: number;
+  upper_bound: number;
+  downside_buffer_pct: number;
+  upside_buffer_pct: number;
+  symmetric_atm_buffer_pct: number;
+  total_width_pct: number;
+  buffer_asymmetry: number;
+}
+
+export interface ScenarioResult {
+  id: string;
+  label: string;
+  atm_pnl: number;
+  delta_from_baseline: number;
+  scenario_pnl: number;
+  shock_spot: number;
+  lower_be: number | null;
+  upper_be: number | null;
+  lower_censored: boolean;
+  upper_censored: boolean;
+  downside_buffer_pct: number;
+  upside_buffer_pct: number;
+  symmetric_buffer_pct: number;
+  passes_atm: boolean;
+}
+
+export interface ScenarioMatrixSummary {
+  scenarios: ScenarioResult[];
+  robust_policy: RobustPolicy;
+  robust_atm_buffer_pct: number;
+  robust_downside_buffer_pct: number;
+  robust_upside_buffer_pct: number;
+  robust_lower_be: number | null;
+  robust_upper_be: number | null;
+  robust_lower_censored: boolean;
+  robust_upper_censored: boolean;
+  scenarios_passing_atm: number;
 }
 
 export interface CapitalBreakdown {
@@ -149,9 +208,30 @@ export interface CurveBundle {
   isDefinedRisk: boolean;
   netDebit: number;
   pop: number;
+  modelledPop: number;
   ev: number;
+  physicalEv: number;
+  fairEvRn: number;
+  expectedShortfall5Pct: number;
+  rvIvRatio: number;
   rocEv: number;
   bufferPct: number;
+  downsideBufferPct: number;
+  upsideBufferPct: number;
+  symmetricAtmBufferPct: number;
+  totalWidthPct: number;
+  bufferAsymmetry: number;
+  lowerCensored: boolean;
+  upperCensored: boolean;
+  atmLowerBe: number | null;
+  atmUpperBe: number | null;
+  greenIntervals: GreenInterval[];
+  robustAtmBufferPct: number;
+  robustDownsideBufferPct: number;
+  robustUpsideBufferPct: number;
+  robustLowerBe: number | null;
+  robustUpperBe: number | null;
+  scenarios: ScenarioResult[];
   ivShockSpan: number;
   spotGreeks: PointGreeks;
   audit: TruthAuditResult;
@@ -401,14 +481,32 @@ export function black76GreeksScalar(
   r: number = DEFAULT_RISK_FREE_RATE,
   dF_dS: number = 1.0,
   carryRate: number = DEFAULT_RISK_FREE_RATE
-): { price: number; delta: number; gamma: number; theta: number; vega: number; weightedVega: number } {
+): {
+  price: number;
+  delta: number;
+  gamma: number;
+  theta: number;
+  vega: number;
+  volga: number;
+  vanna: number;
+  weightedVega: number;
+} {
   const isCall = right === 'C';
   if (remDte <= 1e-6) {
     const intrinsic = isCall ? Math.max(F - K, 0.0) : Math.max(K - F, 0.0);
     let delta = 0.0;
     if (isCall) delta = F > K ? 1.0 : Math.abs(F - K) < 1e-6 ? 0.5 : 0.0;
     else delta = F < K ? -1.0 : Math.abs(F - K) < 1e-6 ? -0.5 : 0.0;
-    return { price: intrinsic, delta, gamma: 0.0, theta: 0.0, vega: 0.0, weightedVega: 0.0 };
+    return {
+      price: intrinsic,
+      delta,
+      gamma: 0.0,
+      theta: 0.0,
+      vega: 0.0,
+      volga: 0.0,
+      vanna: 0.0,
+      weightedVega: 0.0,
+    };
   }
 
   const T = Math.max(remDte, 1e-5) / 365.0;
@@ -442,10 +540,13 @@ export function black76GreeksScalar(
   const dV_dT =
     -r * price + (disc * (Fsafe * sig * pdfD1)) / (2.0 * sqrtT) + dV_dF * (carryRate * Fsafe);
   const theta = -dV_dT / 365.0;
-  const vega = (disc * Fsafe * pdfD1 * sqrtT) / 100.0;
+  const vegaRaw = disc * Fsafe * pdfD1 * sqrtT;
+  const vega = vegaRaw / 100.0;
+  const volga = (vegaRaw * d1 * d2) / sig / 10000.0;
+  const vanna = (-disc * pdfD1 * (d2 / sig) * dF_dS) / 100.0;
   const weightedVega = vega * Math.sqrt(30.0 / Math.max(remDte, 1.0));
 
-  return { price, delta, gamma, theta, vega, weightedVega };
+  return { price, delta, gamma, theta, vega, volga, vanna, weightedVega };
 }
 
 /**
@@ -563,6 +664,18 @@ export interface EvalParams {
   pricingMode?: ChartPricingMode;
   applyBetaAtExpiry?: boolean;
   timeAnchorIso?: string | null;
+  rvIvRatio?: number;
+  robustPolicy?: RobustPolicy;
+  symbol?: string;
+}
+
+export interface SurfaceShockOverrides {
+  frontIvShift?: number;
+  backIvShift?: number;
+  putIvShift?: number;
+  callIvShift?: number;
+  entrySlipFrac?: number;
+  exitSlipFrac?: number;
 }
 
 /**
@@ -579,7 +692,18 @@ export function evaluateOptionStratReference(
 ): PointGreeks {
   const active = legs.filter((l) => l.enabled && l.qty !== 0);
   if (active.length === 0) {
-    return { price: 0, pnl: 0, pnlPct: 0, delta: 0, gamma: 0, theta: 0, vega: 0, weightedVega: 0 };
+    return {
+      price: 0,
+      pnl: 0,
+      pnlPct: 0,
+      delta: 0,
+      gamma: 0,
+      theta: 0,
+      vega: 0,
+      volga: 0,
+      vanna: 0,
+      weightedVega: 0,
+    };
   }
 
   let entryCost = 0.0;
@@ -588,6 +712,8 @@ export function evaluateOptionStratReference(
   let netGamma = 0.0;
   let netTheta = 0.0;
   let netVega = 0.0;
+  let netVolga = 0.0;
+  let netVanna = 0.0;
   let netWVega = 0.0;
 
   for (const l of active) {
@@ -617,6 +743,8 @@ export function evaluateOptionStratReference(
     netGamma += g.gamma * l.qty * 100.0;
     netTheta += g.theta * l.qty * 100.0;
     netVega += g.vega * l.qty * 100.0;
+    netVolga += g.volga * l.qty * 100.0;
+    netVanna += g.vanna * l.qty * 100.0;
     netWVega += g.weightedVega * l.qty * 100.0;
   }
 
@@ -628,6 +756,8 @@ export function evaluateOptionStratReference(
     gamma: netGamma,
     theta: netTheta,
     vega: netVega,
+    volga: netVolga,
+    vanna: netVanna,
     weightedVega: netWVega,
   };
 }
@@ -642,11 +772,23 @@ export function evaluatePositionAtPoint(
   params: EvalParams,
   overrideBeta?: number,
   extraIvShiftDec: number = 0.0,
-  zeroSlippage: boolean = false
+  zeroSlippage: boolean = false,
+  shockOverrides?: SurfaceShockOverrides
 ): PointGreeks {
   const active = legs.filter((l) => l.enabled && l.qty !== 0);
   if (active.length === 0) {
-    return { price: 0, pnl: 0, pnlPct: 0, delta: 0, gamma: 0, theta: 0, vega: 0, weightedVega: 0 };
+    return {
+      price: 0,
+      pnl: 0,
+      pnlPct: 0,
+      delta: 0,
+      gamma: 0,
+      theta: 0,
+      vega: 0,
+      volga: 0,
+      vanna: 0,
+      weightedVega: 0,
+    };
   }
 
   const isOptionStratMode = params.pricingMode === 'optionstrat';
@@ -665,6 +807,10 @@ export function evaluatePositionAtPoint(
   const relMove = (S - params.spot) / Math.max(params.spot, 1e-4);
   const globalShift = params.globalIvOffsetPct / 100.0 + extraIvShiftDec;
   const tiltDec = params.termTiltPct / 100.0;
+  const frontShift = shockOverrides?.frontIvShift ?? 0.0;
+  const backShift = shockOverrides?.backIvShift ?? 0.0;
+  const putShift = shockOverrides?.putIvShift ?? 0.0;
+  const callShift = shockOverrides?.callIvShift ?? 0.0;
 
   let entryCost = 0.0;
   let totalVal = 0.0;
@@ -672,10 +818,20 @@ export function evaluatePositionAtPoint(
   let netGamma = 0.0;
   let netTheta = 0.0;
   let netVega = 0.0;
+  let netVolga = 0.0;
+  let netVanna = 0.0;
   let netWVega = 0.0;
 
   for (const l of active) {
-    const fill = zeroSlippage || isOptionStratMode ? l.mid : l.entryPrice;
+    let fill: number;
+    if (zeroSlippage || isOptionStratMode) {
+      fill = l.mid;
+    } else if (shockOverrides?.entrySlipFrac !== undefined) {
+      const halfSp = Math.max(0.0, (l.ask - l.bid) * 0.5);
+      fill = l.mid + (l.qty > 0 ? shockOverrides.entrySlipFrac * halfSp : -shockOverrides.entrySlipFrac * halfSp);
+    } else {
+      fill = l.entryPrice;
+    }
     entryCost += l.qty * fill * 100.0;
 
     const effDaysFwd = effectiveDecayDays(
@@ -710,15 +866,20 @@ export function evaluatePositionAtPoint(
       effSigma = Math.min(2.5, Math.max(0.01, legIvDec + extraIvShiftDec));
     } else {
       const termMult = Math.min(1.6, Math.sqrt(30.0 / Math.max(l.dte, 5.0)));
-      const tiltWeight = multiExp ? 1.0 - 2.0 * ((l.dte - minDte) / dteSpan) : 0.0;
-      const ivDelta = beta * relMove * termMult + globalShift + tiltDec * tiltWeight;
+      const wExp = multiExp ? (l.dte - minDte) / dteSpan : 0.0;
+      const tiltWeight = multiExp ? 1.0 - 2.0 * wExp : 0.0;
+      const tenorShift = multiExp ? frontShift * (1.0 - wExp) + backShift * wExp : 0.0;
+      const skewShift = l.right === 'P' ? putShift : callShift;
+      const ivDelta =
+        beta * relMove * termMult + globalShift + tiltDec * tiltWeight + tenorShift + skewShift;
       effSigma = Math.min(2.5, Math.max(0.01, baseIv + ivDelta));
     }
 
     const g = black76GreeksScalar(F, l.strike, remDte, effSigma, l.right, r, dF_dS, carryRate);
+    const exitFrac = shockOverrides?.exitSlipFrac ?? 0.15;
     const exitDrag =
       !zeroSlippage && !isOptionStratMode && params.useRealisticSlippage && remDte > 1e-6
-        ? Math.max(0.0, (l.ask - l.bid) * 0.15)
+        ? Math.max(0.0, (l.ask - l.bid) * exitFrac)
         : 0.0;
     const adjPrice = Math.max(0.0, l.qty > 0 ? g.price - exitDrag : g.price + exitDrag);
 
@@ -727,6 +888,8 @@ export function evaluatePositionAtPoint(
     netGamma += g.gamma * l.qty * 100.0;
     netTheta += g.theta * l.qty * 100.0;
     netVega += g.vega * l.qty * 100.0;
+    netVolga += g.volga * l.qty * 100.0;
+    netVanna += g.vanna * l.qty * 100.0;
     netWVega += g.weightedVega * l.qty * 100.0;
   }
 
@@ -739,7 +902,734 @@ export function evaluatePositionAtPoint(
     gamma: netGamma,
     theta: netTheta,
     vega: netVega,
+    volga: netVolga,
+    vanna: netVanna,
     weightedVega: netWVega,
+  };
+}
+
+interface PrecompLeg {
+  qty: number;
+  strike: number;
+  isCall: boolean;
+  remT: number;
+  sqrtT: number;
+  disc: number;
+  pvRemDiv: number;
+  carryMult: number;
+  basisRem: number;
+  ivLocked: boolean;
+  lockedSig: number;
+  baseIv: number;
+  termMult: number;
+  constShift: number;
+  exitDrag: number;
+}
+
+function makeFastScalarEval(
+  active: ActiveLeg[],
+  daysForward: number,
+  params: EvalParams,
+  overrideBeta?: number,
+  extraIvShiftDec: number = 0.0,
+  zeroSlippage: boolean = false,
+  shockOverrides?: SurfaceShockOverrides
+): (S: number) => number {
+  const isOptionStratMode = params.pricingMode === 'optionstrat';
+  const dtes = active.map((l) => l.dte);
+  const minDte = Math.min(...dtes);
+  const maxDte = Math.max(...dtes);
+  const dteSpan = Math.max(maxDte - minDte, 1.0);
+  const multiExp = new Set(dtes).size > 1;
+  const { frontDte: refFrontDte, frontAtmIv } = getFrontReference(active, params.curve);
+
+  const beta = isOptionStratMode
+    ? 0.0
+    : overrideBeta !== undefined
+      ? overrideBeta
+      : params.spotVolBeta;
+  const invSpot = 1.0 / Math.max(params.spot, 1e-4);
+  const globalShift = params.globalIvOffsetPct / 100.0 + extraIvShiftDec;
+  const tiltDec = params.termTiltPct / 100.0;
+  const frontShift = shockOverrides?.frontIvShift ?? 0.0;
+  const backShift = shockOverrides?.backIvShift ?? 0.0;
+  const putShift = shockOverrides?.putIvShift ?? 0.0;
+  const callShift = shockOverrides?.callIvShift ?? 0.0;
+  const exitFrac = shockOverrides?.exitSlipFrac ?? 0.15;
+
+  let entryCost = 0.0;
+  const pre: PrecompLeg[] = new Array(active.length);
+  const rDefault = params.curve?.risk_free_rate ?? DEFAULT_RISK_FREE_RATE;
+  const dtT = Math.max(daysForward, 0.0) / 365.0;
+
+  for (let i = 0; i < active.length; i++) {
+    const l = active[i];
+    let fill: number;
+    if (zeroSlippage || isOptionStratMode) {
+      fill = l.mid;
+    } else if (shockOverrides?.entrySlipFrac !== undefined) {
+      const halfSp = Math.max(0.0, (l.ask - l.bid) * 0.5);
+      fill =
+        l.mid +
+        (l.qty > 0 ? shockOverrides.entrySlipFrac * halfSp : -shockOverrides.entrySlipFrac * halfSp);
+    } else {
+      fill = l.entryPrice;
+    }
+    entryCost += l.qty * fill * 100.0;
+
+    const effDaysFwd = effectiveDecayDays(
+      daysForward,
+      l.dte,
+      params.tradingHoursOnly,
+      params.timeAnchorIso
+    );
+    const remDte = Math.max(l.dte - effDaysFwd, 0.0);
+    const remT = remDte / 365.0;
+
+    const info = params.curve?.expirations?.[l.expiration];
+    let pvRemDiv = 0.0;
+    let carryMult = 1.0;
+    let basisRem = 0.0;
+    if (!info) {
+      carryMult = remT > 1e-9 ? Math.exp(rDefault * remT) : 1.0;
+    } else if (remT > 1e-9) {
+      let pvDiv0 = 0.0;
+      for (const div of params.curve?.dividends ?? []) {
+        if (div.dte <= info.dte + 1e-6) {
+          pvDiv0 += div.amount * Math.exp(-rDefault * div.T);
+          if (daysForward < div.dte) {
+            pvRemDiv += div.amount * Math.exp(-rDefault * Math.max(div.T - dtT, 0.0));
+          }
+        }
+      }
+      carryMult = Math.exp(info.carry_rate * remT);
+      const fClamped0 = (params.curve!.spot - pvDiv0) * Math.exp(info.carry_rate * info.T);
+      const basis0 = info.forward - fClamped0;
+      basisRem = info.T > 1e-9 ? basis0 * (remT / info.T) : 0.0;
+    }
+
+    const legIvDec = l.currentIvPct / 100.0;
+    const backAtmIv = info?.atm_iv ?? null;
+    const baseIv = isOptionStratMode
+      ? legIvDec
+      : forwardVarianceConservedIv(
+          legIvDec,
+          l.dte,
+          refFrontDte,
+          frontAtmIv,
+          effDaysFwd,
+          backAtmIv
+        );
+    const termMult = Math.min(1.6, Math.sqrt(30.0 / Math.max(l.dte, 5.0)));
+    const wExp = multiExp ? (l.dte - minDte) / dteSpan : 0.0;
+    const tiltWeight = multiExp ? 1.0 - 2.0 * wExp : 0.0;
+    const tenorShift = multiExp ? frontShift * (1.0 - wExp) + backShift * wExp : 0.0;
+    const skewShift = l.right === 'P' ? putShift : callShift;
+    const exitDrag =
+      !zeroSlippage && !isOptionStratMode && params.useRealisticSlippage && remDte > 1e-6
+        ? Math.max(0.0, (l.ask - l.bid) * exitFrac)
+        : 0.0;
+
+    pre[i] = {
+      qty: l.qty,
+      strike: l.strike,
+      isCall: l.right === 'C',
+      remT,
+      sqrtT: Math.sqrt(remT),
+      disc: remT > 1e-8 ? Math.exp(-rDefault * remT) : 1.0,
+      pvRemDiv,
+      carryMult,
+      basisRem,
+      ivLocked: l.ivLocked,
+      lockedSig: Math.min(2.5, Math.max(0.01, legIvDec + extraIvShiftDec)),
+      baseIv,
+      termMult,
+      constShift: globalShift + tiltDec * tiltWeight + tenorShift + skewShift,
+      exitDrag,
+    };
+  }
+
+  const nLegs = pre.length;
+  const spotRef = params.spot;
+
+  return (S: number): number => {
+    const relMove = (S - spotRef) * invSpot;
+    let totalVal = 0.0;
+    for (let i = 0; i < nLegs; i++) {
+      const p = pre[i];
+      const F = Math.max(1e-4, (S - p.pvRemDiv) * p.carryMult + p.basisRem);
+      let price: number;
+      if (p.remT <= 1e-8) {
+        price = p.isCall ? Math.max(F - p.strike, 0.0) : Math.max(p.strike - F, 0.0);
+      } else {
+        const sig = p.ivLocked
+          ? p.lockedSig
+          : Math.min(2.5, Math.max(0.01, p.baseIv + beta * relMove * p.termMult + p.constShift));
+        const volSqrtT = sig * p.sqrtT;
+        const d1 = (Math.log(F / p.strike) + 0.5 * sig * sig * p.remT) / volSqrtT;
+        const d2 = d1 - volSqrtT;
+        price = p.isCall
+          ? Math.max(0.0, p.disc * (F * normCdf(d1) - p.strike * normCdf(d2)))
+          : Math.max(0.0, p.disc * (p.strike * normCdf(-d2) - F * normCdf(-d1)));
+      }
+      const adjPrice = Math.max(0.0, p.qty > 0 ? price - p.exitDrag : price + p.exitDrag);
+      totalVal += p.qty * adjPrice * 100.0;
+    }
+    return totalVal - entryCost;
+  };
+}
+
+/**
+ * Safeguarded Brent-Dekker root finder on bracket [a, b] where fa * fb <= 0.
+ * Matches `brent_root` in `backend/pricing.py`.
+ */
+export function brentRoot(
+  fn: (x: number) => number,
+  aIn: number,
+  bIn: number,
+  faIn: number,
+  fbIn: number,
+  tol: number = 1e-4,
+  maxIter: number = 36
+): number {
+  let a = aIn;
+  let b = bIn;
+  let fa = faIn;
+  let fb = fbIn;
+  if (Math.abs(fa) <= 1e-12) return a;
+  if (Math.abs(fb) <= 1e-12) return b;
+  if (Math.abs(fa) < Math.abs(fb)) {
+    [a, b] = [b, a];
+    [fa, fb] = [fb, fa];
+  }
+  let c = a;
+  let fc = fa;
+  let mflag = true;
+  let d = b - a;
+  for (let it = 0; it < maxIter; it++) {
+    if (Math.abs(fb) <= 1e-9 || Math.abs(b - a) <= tol) return b;
+    let s: number;
+    if (fa !== fc && fb !== fc) {
+      s =
+        (a * fb * fc) / ((fa - fb) * (fa - fc)) +
+        (b * fa * fc) / ((fb - fa) * (fb - fc)) +
+        (c * fa * fb) / ((fc - fa) * (fc - fb));
+    } else {
+      s = b - (fb * (b - a)) / (fb - fa);
+    }
+
+    const b1 = (3.0 * a + b) / 4.0;
+    const cond1 = !(s > Math.min(b1, b) && s < Math.max(b1, b));
+    const cond2 = mflag && Math.abs(s - b) >= Math.abs(b - c) * 0.5;
+    const cond3 = !mflag && Math.abs(s - b) >= Math.abs(c - d) * 0.5;
+    const cond4 = mflag && Math.abs(b - c) < tol;
+    const cond5 = !mflag && Math.abs(c - d) < tol;
+    if (cond1 || cond2 || cond3 || cond4 || cond5) {
+      s = 0.5 * (a + b);
+      mflag = true;
+    } else {
+      mflag = false;
+    }
+
+    const fs = fn(s);
+    d = c;
+    c = b;
+    fc = fb;
+    if (fa * fs < 0.0) {
+      b = s;
+      fb = fs;
+    } else {
+      a = s;
+      fa = fs;
+    }
+    if (Math.abs(fa) < Math.abs(fb)) {
+      [a, b] = [b, a];
+      [fa, fb] = [fb, fa];
+    }
+  }
+  return b;
+}
+
+export function findAtmProfitInterval(
+  evalFn: (S: number) => number,
+  spot: number,
+  loInit: number,
+  hiInit: number,
+  nSide: number = 24
+): AtmProfitGeometry {
+  const atmPnl = evalFn(spot);
+  if (atmPnl <= 0.0) {
+    return {
+      atm_profitable: false,
+      atm_pnl: atmPnl,
+      lower_be: null,
+      upper_be: null,
+      lower_censored: false,
+      upper_censored: false,
+      lower_bound: spot,
+      upper_bound: spot,
+      downside_buffer_pct: 0.0,
+      upside_buffer_pct: 0.0,
+      symmetric_atm_buffer_pct: 0.0,
+      total_width_pct: 0.0,
+      buffer_asymmetry: 0.0,
+    };
+  }
+
+  const loClamped = Math.max(0.25, Math.min(loInit, spot * 0.99));
+  const hiClamped = Math.max(hiInit, spot * 1.01);
+
+  let lowerBe: number | null = null;
+  let lowerCensored = false;
+  let lowerBound = loClamped;
+  let prevX = spot;
+  let prevF = atmPnl;
+  for (let i = 1; i <= nSide; i++) {
+    const x = spot + (i / nSide) * (loClamped - spot);
+    const fx = evalFn(x);
+    if (fx <= 0.0) {
+      lowerBe = brentRoot(evalFn, x, prevX, fx, prevF);
+      lowerBound = lowerBe;
+      break;
+    }
+    prevX = x;
+    prevF = fx;
+  }
+
+  if (lowerBe === null) {
+    const loExp = Math.max(0.25, Math.min(loClamped * 0.5, spot - 2.0 * (spot - loClamped)));
+    if (loExp < loClamped - 1e-4) {
+      for (let i = 1; i <= 16; i++) {
+        const x = loClamped + (i / 16) * (loExp - loClamped);
+        const fx = evalFn(x);
+        if (fx <= 0.0) {
+          lowerBe = brentRoot(evalFn, x, prevX, fx, prevF);
+          lowerBound = lowerBe;
+          break;
+        }
+        prevX = x;
+        prevF = fx;
+      }
+    }
+    if (lowerBe === null) {
+      lowerCensored = true;
+      lowerBound = loExp;
+    }
+  }
+
+  let upperBe: number | null = null;
+  let upperCensored = false;
+  let upperBound = hiClamped;
+  prevX = spot;
+  prevF = atmPnl;
+  for (let i = 1; i <= nSide; i++) {
+    const x = spot + (i / nSide) * (hiClamped - spot);
+    const fx = evalFn(x);
+    if (fx <= 0.0) {
+      upperBe = brentRoot(evalFn, prevX, x, prevF, fx);
+      upperBound = upperBe;
+      break;
+    }
+    prevX = x;
+    prevF = fx;
+  }
+
+  if (upperBe === null) {
+    const hiExp = Math.max(hiClamped * 1.5, spot + 2.0 * (hiClamped - spot));
+    for (let i = 1; i <= 16; i++) {
+      const x = hiClamped + (i / 16) * (hiExp - hiClamped);
+      const fx = evalFn(x);
+      if (fx <= 0.0) {
+        upperBe = brentRoot(evalFn, prevX, x, prevF, fx);
+        upperBound = upperBe;
+        break;
+      }
+      prevX = x;
+      prevF = fx;
+    }
+    if (upperBe === null) {
+      upperCensored = true;
+      upperBound = hiExp;
+    }
+  }
+
+  const downsideBuf = Math.max(0.0, ((spot - lowerBound) / spot) * 100.0);
+  const upsideBuf = Math.max(0.0, ((upperBound - spot) / spot) * 100.0);
+  const symBuf = Math.min(downsideBuf, upsideBuf);
+  const totalW = downsideBuf + upsideBuf;
+  const asym = Math.abs(upsideBuf - downsideBuf) / Math.max(totalW, 1e-9);
+
+  return {
+    atm_profitable: true,
+    atm_pnl: atmPnl,
+    lower_be: lowerBe,
+    upper_be: upperBe,
+    lower_censored: lowerCensored,
+    upper_censored: upperCensored,
+    lower_bound: lowerBound,
+    upper_bound: upperBound,
+    downside_buffer_pct: downsideBuf,
+    upside_buffer_pct: upsideBuf,
+    symmetric_atm_buffer_pct: symBuf,
+    total_width_pct: totalW,
+    buffer_asymmetry: asym,
+  };
+}
+
+function extractGreenIntervalsAndBreakevensClient(
+  evalFn: (S: number) => number,
+  gridPrices: number[],
+  pnlGrid: number[],
+  spot: number,
+  atmInfo: AtmProfitGeometry
+): { greenIntervals: GreenInterval[]; breakevens: number[] } {
+  const n = gridPrices.length;
+  if (n < 2) return { greenIntervals: [], breakevens: [] };
+
+  const roots: number[] = [];
+  for (let i = 0; i < n - 1; i++) {
+    const y1 = pnlGrid[i];
+    const y2 = pnlGrid[i + 1];
+    if ((y1 <= 0.0 && y2 > 0.0) || (y1 >= 0.0 && y2 < 0.0)) {
+      const r = brentRoot(evalFn, gridPrices[i], gridPrices[i + 1], y1, y2);
+      if (roots.length === 0 || Math.abs(r - roots[roots.length - 1]) > 1e-3) {
+        roots.push(r);
+      }
+    }
+  }
+
+  let leftRoot: number | null = null;
+  let leftCensored = false;
+  if (pnlGrid[0] > 0.0) {
+    if (atmInfo.atm_profitable && (roots.length === 0 || spot <= roots[0])) {
+      leftRoot = atmInfo.lower_be;
+      leftCensored = atmInfo.lower_censored;
+    } else {
+      const loStart = gridPrices[0];
+      const loExp = Math.max(0.25, Math.min(loStart * 0.5, spot - 2.0 * (spot - loStart)));
+      if (loExp < loStart - 1e-4) {
+        let px = loStart;
+        let pf = pnlGrid[0];
+        for (let i = 1; i <= 16; i++) {
+          const x = loStart + (i / 16) * (loExp - loStart);
+          const fx = evalFn(x);
+          if (fx <= 0.0) {
+            leftRoot = brentRoot(evalFn, x, px, fx, pf);
+            break;
+          }
+          px = x;
+          pf = fx;
+        }
+      }
+      if (leftRoot === null) leftCensored = true;
+    }
+  }
+
+  let rightRoot: number | null = null;
+  let rightCensored = false;
+  if (pnlGrid[n - 1] > 0.0) {
+    if (atmInfo.atm_profitable && (roots.length === 0 || spot >= roots[roots.length - 1])) {
+      rightRoot = atmInfo.upper_be;
+      rightCensored = atmInfo.upper_censored;
+    } else {
+      const hiStart = gridPrices[n - 1];
+      const hiExp = Math.max(hiStart * 1.5, spot + 2.0 * (hiStart - spot));
+      let px = hiStart;
+      let pf = pnlGrid[n - 1];
+      for (let i = 1; i <= 16; i++) {
+        const x = hiStart + (i / 16) * (hiExp - hiStart);
+        const fx = evalFn(x);
+        if (fx <= 0.0) {
+          rightRoot = brentRoot(evalFn, px, x, pf, fx);
+          break;
+        }
+        px = x;
+        pf = fx;
+      }
+      if (rightRoot === null) rightCensored = true;
+    }
+  }
+
+  const allRoots: number[] = [];
+  if (leftRoot !== null) allRoots.push(leftRoot);
+  allRoots.push(...roots);
+  if (rightRoot !== null) allRoots.push(rightRoot);
+  allRoots.sort((a, b) => a - b);
+
+  const dedupRoots: number[] = [];
+  for (const r of allRoots) {
+    if (dedupRoots.length === 0 || Math.abs(r - dedupRoots[dedupRoots.length - 1]) > 1e-3) {
+      dedupRoots.push(r);
+    }
+  }
+
+  const loEdge = dedupRoots.length > 0 ? Math.min(gridPrices[0], dedupRoots[0] - 1.0) : gridPrices[0];
+  const hiEdge =
+    dedupRoots.length > 0
+      ? Math.max(gridPrices[n - 1], dedupRoots[dedupRoots.length - 1] + 1.0)
+      : gridPrices[n - 1];
+  const pts = [loEdge, ...dedupRoots, hiEdge];
+  const greenIntervals: GreenInterval[] = [];
+  const r4 = (v: number) => Math.round(v * 10000) / 10000;
+
+  for (let idx = 0; idx < pts.length - 1; idx++) {
+    const a = pts[idx];
+    const b = pts[idx + 1];
+    if (b - a <= 1e-5) continue;
+    const midX = 0.5 * (a + b);
+    if (evalFn(midX) > 0.0) {
+      const isLeftOpen = idx === 0 && leftCensored;
+      const isRightOpen = idx === pts.length - 2 && rightCensored;
+      const loVal = isLeftOpen ? null : a;
+      const hiVal = isRightOpen ? null : b;
+      const contains = (loVal === null || loVal <= spot) && (hiVal === null || spot <= hiVal);
+      greenIntervals.push({
+        lower: loVal !== null ? r4(loVal) : null,
+        upper: hiVal !== null ? r4(hiVal) : null,
+        lower_censored: isLeftOpen,
+        upper_censored: isRightOpen,
+        contains_spot: contains,
+      });
+    }
+  }
+
+  return {
+    greenIntervals,
+    breakevens: dedupRoots.map(r4),
+  };
+}
+
+function integrateDistributionMetricsClient(
+  SGrid: number[],
+  pnlGrid: number[],
+  spot: number,
+  sigmaDist: number,
+  TEval: number,
+  greenIntervals: GreenInterval[],
+  drift: number = 0.0
+): { ev: number; popPct: number; expectedShortfall5Pct: number } {
+  const n = SGrid.length;
+  const sig = Math.max(sigmaDist, 0.03);
+  const sqrtT = Math.sqrt(Math.max(TEval, 1e-6));
+  const sigSqrtT = sig * sqrtT;
+
+  const dS = (SGrid[n - 1] - SGrid[0]) / Math.max(n - 1, 1);
+  const isOdd = n >= 3 && n % 2 === 1;
+  const mult = dS / (isOdd ? 3.0 : 2.0);
+  const rawMass = new Array<number>(n);
+  let massSum = 0.0;
+
+  for (let i = 0; i < n; i++) {
+    const S = SGrid[i];
+    let sw = 1.0;
+    if (i > 0 && i < n - 1) {
+      sw = isOdd ? (i % 2 === 1 ? 4.0 : 2.0) : 2.0;
+    }
+    const z = (Math.log(S / spot) - (drift - 0.5 * sig * sig) * TEval) / sigSqrtT;
+    const pdf = normPdf(z) / (S * sigSqrtT);
+    const m = sw * mult * pdf;
+    rawMass[i] = m;
+    massSum += m;
+  }
+
+  let ev = 0.0;
+  const pairs: { pnl: number; p: number }[] = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const p = massSum > 0 ? rawMass[i] / massSum : 1.0 / n;
+    ev += p * pnlGrid[i];
+    pairs[i] = { pnl: pnlGrid[i], p };
+  }
+
+  let popProb = 0.0;
+  for (const ivl of greenIntervals) {
+    let cdfLo = 0.0;
+    if (!ivl.lower_censored && ivl.lower !== null) {
+      const zLo =
+        (Math.log(Math.max(ivl.lower, 1e-6) / spot) - (drift - 0.5 * sig * sig) * TEval) /
+        sigSqrtT;
+      cdfLo = normCdf(zLo);
+    }
+    let cdfHi = 1.0;
+    if (!ivl.upper_censored && ivl.upper !== null) {
+      const zHi =
+        (Math.log(Math.max(ivl.upper, 1e-6) / spot) - (drift - 0.5 * sig * sig) * TEval) /
+        sigSqrtT;
+      cdfHi = normCdf(zHi);
+    }
+    popProb += Math.max(0.0, cdfHi - cdfLo);
+  }
+  const popPct = Math.min(99.99, Math.max(0.0, popProb * 100.0));
+
+  pairs.sort((a, b) => a.pnl - b.pnl);
+  const alpha = 0.05;
+  let cumP = 0.0;
+  let tailSum = 0.0;
+  for (let i = 0; i < n; i++) {
+    const { pnl, p } = pairs[i];
+    if (cumP + p <= alpha) {
+      tailSum += pnl * p;
+      cumP += p;
+    } else {
+      const remP = alpha - cumP;
+      if (remP > 0.0) {
+        tailSum += pnl * remP;
+        cumP = alpha;
+      }
+      break;
+    }
+  }
+  const expectedShortfall5Pct = cumP > 1e-9 ? tailSum / cumP : pairs[0].pnl;
+
+  return { ev, popPct, expectedShortfall5Pct };
+}
+
+export function computeScenarioMatrixClient(
+  active: ActiveLeg[],
+  params: EvalParams,
+  daysForward: number,
+  sd1Move: number,
+  loInit: number,
+  hiInit: number
+): ScenarioMatrixSummary {
+  const spot = Math.max(params.spot, 1.0);
+  const sym = params.symbol ?? (active[0]?.symbol?.split('_')[0] ?? '');
+  const refBeta =
+    Math.abs(params.spotVolBeta) > 1e-6 ? params.spotVolBeta : defaultSpotVolBeta(sym);
+  const shockVol = 0.015 * Math.abs(refBeta);
+  const robustPolicy: RobustPolicy = params.robustPolicy ?? 'iv_robust';
+
+  const specs: {
+    id: string;
+    label: string;
+    beta?: number;
+    iv: number;
+    sEval: number;
+    ov?: SurfaceShockOverrides;
+  }[] = [
+    { id: 'baseline', label: 'Baseline', iv: 0.0, sEval: spot },
+    { id: 'iv_up_3', label: 'IV +3%', iv: 0.03, sEval: spot },
+    { id: 'iv_dn_3', label: 'IV -3%', iv: -0.03, sEval: spot },
+    {
+      id: 'twist_front_up',
+      label: 'Twist +3F/-1B',
+      iv: 0.0,
+      sEval: spot,
+      ov: { frontIvShift: 0.03, backIvShift: -0.01 },
+    },
+    {
+      id: 'twist_front_dn',
+      label: 'Twist -3F/+1B',
+      iv: 0.0,
+      sEval: spot,
+      ov: { frontIvShift: -0.03, backIvShift: 0.01 },
+    },
+    {
+      id: 'skew_steepen',
+      label: 'Skew Steepen',
+      iv: 0.0,
+      sEval: spot,
+      ov: { putIvShift: 0.02, callIvShift: -0.01 },
+    },
+    {
+      id: 'skew_flatten',
+      label: 'Skew Flatten',
+      iv: 0.0,
+      sEval: spot,
+      ov: { putIvShift: -0.02, callIvShift: 0.01 },
+    },
+    {
+      id: 'spot_dn_vol_up',
+      label: 'Spot -1σ / IV Up',
+      beta: refBeta,
+      iv: shockVol,
+      sEval: Math.max(0.5, spot - sd1Move),
+    },
+    {
+      id: 'spot_up_vol_dn',
+      label: 'Spot +1σ / IV Dn',
+      beta: refBeta,
+      iv: -shockVol,
+      sEval: spot + sd1Move,
+    },
+    {
+      id: 'exec_cost_stress',
+      label: 'Exec Cost 50/25',
+      iv: 0.0,
+      sEval: spot,
+      ov: { entrySlipFrac: 0.5, exitSlipFrac: 0.25 },
+    },
+  ];
+
+  const scenarios: ScenarioResult[] = [];
+  const rawIntervals: AtmProfitGeometry[] = [];
+  let baselineAtmPnl: number | null = null;
+  const r2 = (v: number) => Math.round(v * 100) / 100;
+
+  for (const sp of specs) {
+    const fn = makeFastScalarEval(
+      active,
+      daysForward,
+      params,
+      sp.beta,
+      sp.iv,
+      false,
+      sp.ov
+    );
+    const ivl = findAtmProfitInterval(fn, spot, loInit, hiInit, 24);
+    if (baselineAtmPnl === null) baselineAtmPnl = ivl.atm_pnl;
+    const scenPnl = Math.abs(sp.sEval - spot) < 1e-9 ? ivl.atm_pnl : fn(sp.sEval);
+    rawIntervals.push(ivl);
+    scenarios.push({
+      id: sp.id,
+      label: sp.label,
+      atm_pnl: r2(ivl.atm_pnl),
+      delta_from_baseline: r2(ivl.atm_pnl - baselineAtmPnl),
+      scenario_pnl: r2(scenPnl),
+      shock_spot: r2(sp.sEval),
+      lower_be: ivl.lower_be !== null ? r2(ivl.lower_be) : null,
+      upper_be: ivl.upper_be !== null ? r2(ivl.upper_be) : null,
+      lower_censored: ivl.lower_censored,
+      upper_censored: ivl.upper_censored,
+      downside_buffer_pct: r2(ivl.downside_buffer_pct),
+      upside_buffer_pct: r2(ivl.upside_buffer_pct),
+      symmetric_buffer_pct: r2(ivl.symmetric_atm_buffer_pct),
+      passes_atm: ivl.atm_profitable,
+    });
+  }
+
+  let robDn = 0.0;
+  let robUp = 0.0;
+  let robSym = 0.0;
+  let robLCens = false;
+  let robUCens = false;
+  let robLBe: number | null = null;
+  let robUBe: number | null = null;
+
+  if (scenarios.every((s) => s.passes_atm)) {
+    const lRob = Math.max(...rawIntervals.map((iv) => iv.lower_bound));
+    const uRob = Math.min(...rawIntervals.map((iv) => iv.upper_bound));
+    if (lRob < spot && spot < uRob) {
+      robDn = ((spot - lRob) / spot) * 100.0;
+      robUp = ((uRob - spot) / spot) * 100.0;
+      robSym = Math.min(robDn, robUp);
+      robLCens = rawIntervals.every((iv) => iv.lower_censored);
+      robUCens = rawIntervals.every((iv) => iv.upper_censored);
+      robLBe = robLCens ? null : r2(lRob);
+      robUBe = robUCens ? null : r2(uRob);
+    }
+  }
+
+  return {
+    scenarios,
+    robust_policy: robustPolicy,
+    robust_atm_buffer_pct: r2(robSym),
+    robust_downside_buffer_pct: r2(robDn),
+    robust_upside_buffer_pct: r2(robUp),
+    robust_lower_be: robLBe,
+    robust_upper_be: robUBe,
+    robust_lower_censored: robLCens,
+    robust_upper_censored: robUCens,
+    scenarios_passing_atm: scenarios.filter((s) => s.passes_atm).length,
   };
 }
 
@@ -849,9 +1739,9 @@ export function computeCapitalBreakdown(
 }
 
 /**
- * Generates the complete 60 FPS curve bundle, breakevens, stop triggers, BPR, POP/EV,
- * and live 6-Gate Truth Audit. Decision metrics (POP/EV/buffer/triggers/capital) are
- * computed on a canonical +-4.0 SD domain so chart zooming never alters them.
+ * Generates the complete 60 FPS curve bundle, Brent-refined two-sided ATM geometry,
+ * 10-scenario stress matrix, dual-distribution POP/EV, and 7-Gate Truth Audit.
+ * Decision metrics are computed on a canonical +-4.5 SD domain so chart zooming never alters them.
  */
 export function computeFullPayoffBundle(
   legs: ActiveLeg[],
@@ -862,6 +1752,7 @@ export function computeFullPayoffBundle(
 ): CurveBundle {
   const active = legs.filter((l) => l.enabled && l.qty !== 0);
   const spot = Math.max(params.spot, 1.0);
+  const rvIvRatio = params.rvIvRatio ?? 1.0;
 
   if (active.length === 0) {
     return {
@@ -889,11 +1780,43 @@ export function computeFullPayoffBundle(
       isDefinedRisk: true,
       netDebit: 0,
       pop: 0,
+      modelledPop: 0,
       ev: 0,
+      physicalEv: 0,
+      fairEvRn: 0,
+      expectedShortfall5Pct: 0,
+      rvIvRatio,
       rocEv: 0,
       bufferPct: 0,
+      downsideBufferPct: 0,
+      upsideBufferPct: 0,
+      symmetricAtmBufferPct: 0,
+      totalWidthPct: 0,
+      bufferAsymmetry: 0,
+      lowerCensored: false,
+      upperCensored: false,
+      atmLowerBe: null,
+      atmUpperBe: null,
+      greenIntervals: [],
+      robustAtmBufferPct: 0,
+      robustDownsideBufferPct: 0,
+      robustUpsideBufferPct: 0,
+      robustLowerBe: null,
+      robustUpperBe: null,
+      scenarios: [],
       ivShockSpan: 0,
-      spotGreeks: { price: 0, pnl: 0, pnlPct: 0, delta: 0, gamma: 0, theta: 0, vega: 0, weightedVega: 0 },
+      spotGreeks: {
+        price: 0,
+        pnl: 0,
+        pnlPct: 0,
+        delta: 0,
+        gamma: 0,
+        theta: 0,
+        vega: 0,
+        volga: 0,
+        vanna: 0,
+        weightedVega: 0,
+      },
       audit: { overall: 'WARN', pass_count: 0, warn_count: 0, fail_count: 0, gates: [] },
     };
   }
@@ -928,104 +1851,109 @@ export function computeFullPayoffBundle(
     : Math.max(spot * 20.0, Math.abs(netDebit), 2500.0);
 
   // -------------------------------------------------------------------------
-  // 1. CANONICAL +-4.0 SD DECISION METRIC GRID (completely decoupled from zoom)
+  // 1. CANONICAL +-4.5 SD DECISION METRIC GRID (odd N=201 for Simpson quadrature)
   // -------------------------------------------------------------------------
   const minStrike = Math.min(...active.map((l) => l.strike));
   const maxStrike = Math.max(...active.map((l) => l.strike));
   const canonLo = Math.max(
     0.5,
     Math.min(
-      spot * Math.exp(-4.0 * sigmaRef * Math.sqrt(Teval)),
-      spot - Math.max(spot * 0.08, 4.0 * sd1Move),
+      spot * Math.exp(-4.5 * sigmaRef * Math.sqrt(Teval)),
+      spot - Math.max(spot * 0.08, 4.5 * sd1Move),
       minStrike - sd1Move
     )
   );
   const canonHi = Math.max(
-    spot * Math.exp(4.0 * sigmaRef * Math.sqrt(Teval)),
-    spot + Math.max(spot * 0.08, 4.0 * sd1Move),
+    spot * Math.exp(4.5 * sigmaRef * Math.sqrt(Teval)),
+    spot + Math.max(spot * 0.08, 4.5 * sd1Move),
     maxStrike + sd1Move
   );
-  const canonN = 161;
+  const canonN = 201;
   const canonStep = (canonHi - canonLo) / (canonN - 1);
   const canonPrices = new Array<number>(canonN);
   const canonPnl = new Array<number>(canonN);
-  const canonWeights = new Array<number>(canonN);
-  let canonWeightSum = 0.0;
+  const canonRnPnl = new Array<number>(canonN);
+
+  const fastBaseEval = makeFastScalarEval(active, clampedDaysFwd, params);
+  const fastRnEval = makeFastScalarEval(active, clampedDaysFwd, params, 0.0);
+
   let maxProfit = -Infinity;
   let worstGridLoss = Infinity;
-
   for (let i = 0; i < canonN; i++) {
     const S = canonLo + i * canonStep;
     canonPrices[i] = S;
-    const pt = evaluatePositionAtPoint(active, S, clampedDaysFwd, params);
-    canonPnl[i] = pt.pnl;
-    if (pt.pnl > maxProfit) maxProfit = pt.pnl;
-    if (pt.pnl < worstGridLoss) worstGridLoss = pt.pnl;
-
-    const z =
-      (Math.log(S / spot) + 0.5 * sigmaRef * sigmaRef * Teval) / (sigmaRef * Math.sqrt(Teval));
-    const w = normPdf(z) / S;
-    canonWeights[i] = w;
-    canonWeightSum += w;
+    const pReal = fastBaseEval(S);
+    canonPnl[i] = pReal;
+    canonRnPnl[i] = fastRnEval(S);
+    if (pReal > maxProfit) maxProfit = pReal;
+    if (pReal < worstGridLoss) worstGridLoss = pReal;
   }
 
-  let popProb = 0.0;
-  let ev = 0.0;
-  for (let i = 0; i < canonN; i++) {
-    const wn = canonWeightSum > 0 ? canonWeights[i] / canonWeightSum : 1.0 / canonN;
-    if (canonPnl[i] > 0) popProb += wn;
-    ev += wn * canonPnl[i];
-  }
-  const pop = popProb * 100.0;
+  // Exact Brent ATM geometry & disjoint green intervals
+  const atmGeom = findAtmProfitInterval(fastBaseEval, spot, canonLo, canonHi, 24);
+  const { greenIntervals, breakevens } = extractGreenIntervalsAndBreakevensClient(
+    fastBaseEval,
+    canonPrices,
+    canonPnl,
+    spot,
+    atmGeom
+  );
+
+  // Dual expectancy: risk-neutral (RV=IV, drift=r) vs declared physical vol (RV/IV ratio)
+  const rRate = params.curve?.risk_free_rate ?? DEFAULT_RISK_FREE_RATE;
+  const rnDist = integrateDistributionMetricsClient(
+    canonPrices,
+    canonRnPnl,
+    spot,
+    sigmaRef,
+    Teval,
+    greenIntervals,
+    rRate
+  );
+  const sigmaPhys = Math.min(1.5, Math.max(0.04, sigmaRef * Math.max(0.25, rvIvRatio)));
+  const physDist = integrateDistributionMetricsClient(
+    canonPrices,
+    canonPnl,
+    spot,
+    sigmaPhys,
+    Teval,
+    greenIntervals,
+    0.0
+  );
+
+  const fairEvRn = rnDist.ev;
+  const physicalEv = physDist.ev;
+  const modelledPop = physDist.popPct;
+  const expectedShortfall5Pct = physDist.expectedShortfall5Pct;
+  const pop = modelledPop;
+  const ev = physicalEv;
   const rocEv = (ev / Math.max(capital, 50.0)) * 100.0;
-
-  // Exact zero-crossings on canonical domain
-  const breakevens: number[] = [];
-  for (let i = 0; i < canonN - 1; i++) {
-    const y1 = canonPnl[i];
-    const y2 = canonPnl[i + 1];
-    if ((y1 <= 0 && y2 > 0) || (y1 >= 0 && y2 < 0)) {
-      const frac = Math.abs(y1) / Math.max(Math.abs(y2 - y1), 1e-6);
-      breakevens.push(canonPrices[i] + frac * (canonPrices[i + 1] - canonPrices[i]));
-    }
-  }
 
   const spotGreeks = evaluatePositionAtPoint(active, spot, clampedDaysFwd, params);
   spotGreeks.pnlPct = (spotGreeks.pnl / Math.max(capital, 50.0)) * 100.0;
 
-  // Strictly require ATM core > 0 before reporting any profit buffer (no remote green mirage)
-  let lowerBe = spot;
-  let upperBe = spot;
-  let bufferPct = 0.0;
+  const downsideBufferPct = atmGeom.downside_buffer_pct;
+  const upsideBufferPct = atmGeom.upside_buffer_pct;
+  const symmetricAtmBufferPct = atmGeom.symmetric_atm_buffer_pct;
+  const totalWidthPct = atmGeom.total_width_pct;
+  const bufferAsymmetry = atmGeom.buffer_asymmetry;
+  const bufferPct = totalWidthPct;
+
+  // 10-Scenario Factorized Matrix & Robust Intersection
+  const scenSummary = computeScenarioMatrixClient(
+    active,
+    params,
+    clampedDaysFwd,
+    sd1Move,
+    canonLo,
+    canonHi
+  );
+
+  // Stop-loss / Danger triggers (-5% of capital, min -$35) on canonical domain
   const canonAtmIdx = canonPrices.reduce(
     (best, p, idx) => (Math.abs(p - spot) < Math.abs(canonPrices[best] - spot) ? idx : best),
     0
   );
-  if (spotGreeks.pnl > 0.0 && canonPnl[canonAtmIdx] > 0.0) {
-    let l = canonAtmIdx;
-    let r = canonAtmIdx;
-    while (l > 0 && canonPnl[l - 1] > 0) l--;
-    while (r < canonN - 1 && canonPnl[r + 1] > 0) r++;
-    if (l > 0) {
-      const y1 = canonPnl[l - 1];
-      const y2 = canonPnl[l];
-      const frac = Math.abs(y1) / Math.max(Math.abs(y2 - y1), 1e-6);
-      lowerBe = canonPrices[l - 1] + frac * (canonPrices[l] - canonPrices[l - 1]);
-    } else {
-      lowerBe = canonPrices[0];
-    }
-    if (r < canonN - 1) {
-      const y1 = canonPnl[r];
-      const y2 = canonPnl[r + 1];
-      const frac = Math.abs(y1) / Math.max(Math.abs(y2 - y1), 1e-6);
-      upperBe = canonPrices[r] + frac * (canonPrices[r + 1] - canonPrices[r]);
-    } else {
-      upperBe = canonPrices[canonN - 1];
-    }
-    bufferPct = Math.max(0.0, ((upperBe - lowerBe) / spot) * 100.0);
-  }
-
-  // Stop-loss / Danger triggers (-5% of capital, min -$35) on canonical domain
   const stopThresh = -Math.max(35.0, 0.05 * capital);
   let lowerTrigger: number | null = null;
   let upperTrigger: number | null = null;
@@ -1086,7 +2014,7 @@ export function computeFullPayoffBundle(
   const shockDn = evaluatePositionAtPoint(active, spot, clampedDaysFwd, params, undefined, -0.02);
   const ivShockSpan = Math.abs(shockUp.pnl - shockDn.pnl);
 
-  // Live 6-Gate Truth Audit
+  // Live 7-Gate Truth Audit
   const audit = computeClientTruthAudit(
     active,
     params,
@@ -1097,7 +2025,19 @@ export function computeFullPayoffBundle(
     spotGreeks.pnl,
     bufferPct,
     lowerTrigger,
-    upperTrigger
+    upperTrigger,
+    {
+      symmetricAtmBufferPct,
+      robustAtmBufferPct: scenSummary.robust_atm_buffer_pct,
+      physicalEv,
+      fairEvRn,
+      expectedShortfall5Pct,
+      rvIvRatio,
+      scenarios: scenSummary.scenarios,
+      netVolga: spotGreeks.volga,
+      netVanna: spotGreeks.vanna,
+      netWVega: spotGreeks.weightedVega,
+    }
   );
 
   return {
@@ -1125,13 +2065,48 @@ export function computeFullPayoffBundle(
     isDefinedRisk: defCheck.ok,
     netDebit,
     pop,
+    modelledPop,
     ev,
+    physicalEv,
+    fairEvRn,
+    expectedShortfall5Pct,
+    rvIvRatio,
     rocEv,
     bufferPct,
+    downsideBufferPct,
+    upsideBufferPct,
+    symmetricAtmBufferPct,
+    totalWidthPct,
+    bufferAsymmetry,
+    lowerCensored: atmGeom.lower_censored,
+    upperCensored: atmGeom.upper_censored,
+    atmLowerBe: atmGeom.lower_be,
+    atmUpperBe: atmGeom.upper_be,
+    greenIntervals,
+    robustAtmBufferPct: scenSummary.robust_atm_buffer_pct,
+    robustDownsideBufferPct: scenSummary.robust_downside_buffer_pct,
+    robustUpsideBufferPct: scenSummary.robust_upside_buffer_pct,
+    robustLowerBe: scenSummary.robust_lower_be,
+    robustUpperBe: scenSummary.robust_upper_be,
+    scenarios: scenSummary.scenarios,
     ivShockSpan,
     spotGreeks,
     audit,
   };
+}
+
+export interface Phase2AuditExtras {
+  symmetricAtmBufferPct?: number;
+  robustAtmBufferPct?: number;
+  physicalEv?: number;
+  fairEvRn?: number;
+  expectedShortfall5Pct?: number;
+  rvIvRatio?: number;
+  scenarios?: ScenarioResult[];
+  netVolga?: number;
+  netVanna?: number;
+  netWVega?: number;
+  minBufPct?: number;
 }
 
 export function computeClientTruthAudit(
@@ -1144,12 +2119,27 @@ export function computeClientTruthAudit(
   pnlAtm: number,
   bufferPct: number,
   lowerTrigger: number | null,
-  upperTrigger: number | null
+  upperTrigger: number | null,
+  extras?: Phase2AuditExtras
 ): TruthAuditResult {
   const gates: TruthGate[] = [];
   const spot = params.spot;
+  const capDenom = Math.max(capital, 50.0);
+  const robustPolicy: RobustPolicy = params.robustPolicy ?? 'iv_robust';
+  const minBufPct = extras?.minBufPct ?? 0.75;
 
-  // 1. Parity Integrity: compare T+0 model price (at calibrated baseIvPct, zero offsets) vs market mid
+  // 1. Defined Risk
+  gates.push({
+    id: 'defined_risk',
+    label: 'Defined Risk',
+    status: defCheck.ok ? 'PASS' : 'FAIL',
+    value: defCheck.ok ? `${defCheck.expCount}/${defCheck.expCount} Exps` : `Naked @ ${defCheck.badExp}`,
+    detail: defCheck.ok
+      ? 'Cumulative remaining Call & Put quantities stay >= 0 at every expiration milestone.'
+      : `Uncovered back-month short exposure on/after ${defCheck.badExp} (Calls=${defCheck.badCalls}, Puts=${defCheck.badPuts}).`,
+  });
+
+  // 2. Parity Integrity
   let t0ModelVal = 0.0;
   let marketMidVal = 0.0;
   for (const l of active) {
@@ -1170,33 +2160,128 @@ export function computeClientTruthAudit(
         : `T+0 model-vs-market mid discrepancy is $${parityErr.toFixed(2)}.`,
   });
 
-  // 2. Defined Risk
-  gates.push({
-    id: 'defined_risk',
-    label: 'Defined Risk',
-    status: defCheck.ok ? 'PASS' : 'FAIL',
-    value: defCheck.ok ? `${defCheck.expCount}/${defCheck.expCount} Exps` : `Naked @ ${defCheck.badExp}`,
-    detail: defCheck.ok
-      ? 'Cumulative remaining Call & Put quantities stay >= 0 at every expiration milestone.'
-      : `Uncovered back-month short exposure on/after ${defCheck.badExp} (Calls=${defCheck.badCalls}, Puts=${defCheck.badPuts}).`,
-  });
+  // 3. ATM Core Buffer & Robust Intersection
+  const symBuf = extras?.symmetricAtmBufferPct ?? (pnlAtm > 0 ? 0.5 * bufferPct : 0.0);
+  const robBuf = extras?.robustAtmBufferPct ?? symBuf;
+  const lowDist = lowerTrigger ? ((spot - lowerTrigger) / spot) * 100.0 : 99.0;
+  const highDist = upperTrigger ? ((upperTrigger - spot) / spot) * 100.0 : 99.0;
+  const minDist = Math.min(lowDist, highDist);
 
-  // 3. Volatility Agnosticism
-  const ivSpanPct = (ivShockSpan / Math.max(capital, 50.0)) * 100.0;
+  let atmStatus: 'PASS' | 'WARN' | 'FAIL' = 'PASS';
+  if (pnlAtm <= 0.0 || symBuf < minBufPct || (robustPolicy === 'iv_robust' && robBuf <= 0.0)) {
+    atmStatus = 'FAIL';
+  } else if (
+    symBuf < Math.max(1.25, minBufPct * 1.6) ||
+    minDist < 0.9 ||
+    (robustPolicy === 'long_vol_convexity' && robBuf <= 0.0)
+  ) {
+    atmStatus = 'WARN';
+  }
+
   gates.push({
-    id: 'vol_agnostic',
-    label: 'Vol Agnostic',
-    status: ivSpanPct <= 15.0 ? 'PASS' : ivSpanPct <= 30.0 ? 'WARN' : 'FAIL',
-    value: `${ivSpanPct.toFixed(1)}% Cap`,
+    id: 'atm_core_buffer',
+    label: 'ATM Core',
+    status: atmStatus,
+    value: `${symBuf.toFixed(1)}% Min`,
     detail:
-      ivSpanPct <= 15.0
-        ? `±2% parallel IV shift moves P&L by $${ivShockSpan.toFixed(0)} (${ivSpanPct.toFixed(1)}% of capital <= 15%).`
-        : ivSpanPct <= 30.0
-          ? `Moderate vega exposure: ±2% IV shift moves P&L by $${ivShockSpan.toFixed(0)} (${ivSpanPct.toFixed(1)}% of capital).`
-          : `Hidden vega bomb: ±2% IV shift swings P&L by $${ivShockSpan.toFixed(0)} (${ivSpanPct.toFixed(1)}% > 30%).`,
+      atmStatus === 'PASS'
+        ? `Positive ATM core (+$${pnlAtm.toFixed(0)}), min-side buffer ${symBuf.toFixed(2)}%, robust intersection ${robBuf.toFixed(2)}%.`
+        : `ATM P&L $${pnlAtm.toFixed(0)}, min-side buffer ${symBuf.toFixed(2)}%, robust intersection ${robBuf.toFixed(2)}%.`,
   });
 
-  // 4. Dividend Assignment Guard
+  // 4. Expectancy Gate (Negative net EV can NEVER receive PASS)
+  const physEv = extras?.physicalEv;
+  const rnEv = extras?.fairEvRn ?? physEv ?? 0.0;
+  const rvRatio = extras?.rvIvRatio ?? params.rvIvRatio ?? 1.0;
+  const esTxt =
+    extras?.expectedShortfall5Pct !== undefined
+      ? ` | Tail ES5%: $${extras.expectedShortfall5Pct.toFixed(0)}`
+      : '';
+
+  let evStatus: 'PASS' | 'WARN' | 'FAIL' = 'WARN';
+  let evBadge = 'N/A';
+  let evDetail = 'Net expectancy not supplied.';
+  if (physEv !== undefined) {
+    const evRoc = (physEv / capDenom) * 100.0;
+    if (physEv <= 0.0) {
+      evStatus = 'FAIL';
+      evBadge = `-$${Math.abs(physEv).toFixed(0)}`;
+      evDetail = `Negative net modelled EV ($${physEv.toFixed(2)} at RV/IV=${rvRatio.toFixed(2)}; RN fair EV=$${rnEv.toFixed(2)}${esTxt}). Negative EV cannot pass.`;
+    } else if (evRoc < 0.5) {
+      evStatus = 'WARN';
+      evBadge = `+$${physEv.toFixed(0)}`;
+      evDetail = `Thin positive net EV (+$${physEv.toFixed(2)}, ${evRoc.toFixed(2)}% ROC at RV/IV=${rvRatio.toFixed(2)}; RN fair EV=$${rnEv.toFixed(2)}${esTxt}).`;
+    } else {
+      evStatus = 'PASS';
+      evBadge = `+$${physEv.toFixed(0)}`;
+      evDetail = `Positive net modelled EV (+$${physEv.toFixed(2)}, ${evRoc.toFixed(2)}% ROC at RV/IV=${rvRatio.toFixed(2)}; RN fair EV=$${rnEv.toFixed(2)}${esTxt}).`;
+    }
+  }
+  gates.push({
+    id: 'expectancy_gate',
+    label: 'Expectancy',
+    status: evStatus,
+    value: evBadge,
+    detail: evDetail,
+  });
+
+  // 5. Volatility Robustness (Individual scenario checks)
+  const scens = extras?.scenarios;
+  const netVolga = extras?.netVolga ?? 0.0;
+  const netVanna = extras?.netVanna ?? 0.0;
+  const netWVega = extras?.netWVega ?? 0.0;
+  let vrStatus: 'PASS' | 'WARN' | 'FAIL' = 'PASS';
+  let vrVal = '';
+  let vrDetail = '';
+
+  if (scens && scens.length > 0) {
+    const volIds = new Set([
+      'iv_up_3',
+      'iv_dn_3',
+      'twist_front_up',
+      'twist_front_dn',
+      'skew_steepen',
+      'skew_flatten',
+    ]);
+    const volScens = scens.filter((s) => volIds.has(s.id));
+    const ivUpOk = scens.find((s) => s.id === 'iv_up_3')?.passes_atm ?? false;
+    const ivDnOk = scens.find((s) => s.id === 'iv_dn_3')?.passes_atm ?? false;
+    const nVolPass = volScens.filter((s) => s.passes_atm).length;
+    const worstVol = volScens.reduce((m, s) => Math.min(m, s.atm_pnl), Infinity);
+
+    if (robustPolicy === 'long_vol_convexity') {
+      if (netVolga > 0.0 && ivUpOk && Math.abs(netWVega) <= 0.35 * capDenom) {
+        vrStatus = nVolPass >= 4 ? 'PASS' : 'WARN';
+      } else if (netVolga <= 0.0 && !ivUpOk) {
+        vrStatus = 'FAIL';
+      } else {
+        vrStatus = 'WARN';
+      }
+      vrVal = `Vg ${netVolga >= 0 ? '+' : ''}${netVolga.toFixed(1)}`;
+      vrDetail = `Long-Vol Convexity mode: Volga=${netVolga.toFixed(2)}, Vanna=${netVanna.toFixed(2)}, W-Vega=$${netWVega.toFixed(0)}, ${nVolPass}/${volScens.length} vol scenarios ATM>0 (worst $${worstVol.toFixed(0)}).`;
+    } else {
+      if (!(ivUpOk && ivDnOk) || nVolPass < 4 || worstVol < -0.25 * capDenom) vrStatus = 'FAIL';
+      else if (nVolPass < volScens.length) vrStatus = 'WARN';
+      else vrStatus = 'PASS';
+      vrVal = `${nVolPass}/${volScens.length} Vol`;
+      vrDetail = `${nVolPass}/${volScens.length} vol/skew/twist scenarios stay ATM>0 (IV+3%=${ivUpOk ? 'OK' : 'FAIL'}, IV-3%=${ivDnOk ? 'OK' : 'FAIL'}, worst=$${worstVol.toFixed(0)}, Volga=${netVolga.toFixed(2)}).`;
+    }
+  } else {
+    const ivSpanPct = (ivShockSpan / capDenom) * 100.0;
+    vrStatus = ivSpanPct <= 15.0 ? 'PASS' : ivSpanPct <= 30.0 ? 'WARN' : 'FAIL';
+    vrVal = `${ivSpanPct.toFixed(1)}% Cap`;
+    vrDetail = `±2% parallel IV shift moves P&L by $${ivShockSpan.toFixed(0)} (${ivSpanPct.toFixed(1)}% of capital).`;
+  }
+
+  gates.push({
+    id: 'vol_robustness',
+    label: 'Vol Robust',
+    status: vrStatus,
+    value: vrVal,
+    detail: vrDetail,
+  });
+
+  // 6. Dividend Assignment Guard
   const divFail: string[] = [];
   const divWarn: string[] = [];
   for (const l of active) {
@@ -1240,7 +2325,7 @@ export function computeClientTruthAudit(
             : 'No discrete ex-dividend drop detected across active expirations.',
   });
 
-  // 5. Liquidity & Slippage + Quote Hygiene
+  // 7. Liquidity & Quote Quality
   const totalBaDollars = active.reduce(
     (acc, l) => acc + Math.abs(l.qty) * Math.max(0.0, l.ask - l.bid) * 100.0,
     0.0
@@ -1267,7 +2352,7 @@ export function computeClientTruthAudit(
   }
 
   gates.push({
-    id: 'liquidity_slippage',
+    id: 'liquidity_quality',
     label: 'Liquidity',
     status: lqStatus,
     value: `${Math.min(baVsMaxP, 999).toFixed(0)}% B/A`,
@@ -1279,24 +2364,6 @@ export function computeClientTruthAudit(
           }${staleLegs.length ? `; ${staleLegs.length} stale leg(s)` : ''}${
             lowOi.length ? `; ${lowOi.length} leg(s) OI < 50` : ''
           }${wideLegs.length ? `; ${wideLegs.length} leg(s) spread > 10% mid` : ''}.`,
-  });
-
-  // 6. Exit Clarity
-  const lowDist = lowerTrigger ? ((spot - lowerTrigger) / spot) * 100.0 : 99.0;
-  const highDist = upperTrigger ? ((upperTrigger - spot) / spot) * 100.0 : 99.0;
-  const minDist = Math.min(lowDist, highDist);
-  const exStatus: 'PASS' | 'WARN' | 'FAIL' =
-    pnlAtm <= 0 || bufferPct < 0.8 ? 'FAIL' : bufferPct < 2.0 || minDist < 0.9 ? 'WARN' : 'PASS';
-
-  gates.push({
-    id: 'exit_clarity',
-    label: 'Triggers',
-    status: exStatus,
-    value: `${bufferPct.toFixed(1)}% Buf`,
-    detail:
-      exStatus === 'PASS'
-        ? `Positive ATM tent (+$${pnlAtm.toFixed(0)}), ${bufferPct.toFixed(1)}% green buffer, clean -5% stop triggers.`
-        : `ATM P&L $${pnlAtm.toFixed(0)} with ${bufferPct.toFixed(1)}% buffer width.`,
   });
 
   const passCount = gates.filter((g) => g.status === 'PASS').length;

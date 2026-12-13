@@ -115,6 +115,8 @@ class ScanRequest(BaseModel):
     reject_zero_bid: bool = False
     reject_stale: bool = False
     max_quote_age_sec: float = 300.0
+    rv_iv_ratio: float = 1.0
+    robust_policy: str = "iv_robust"
 
 
 class CreatePaperPositionRequest(BaseModel):
@@ -231,24 +233,47 @@ async def api_scan(req: ScanRequest) -> dict:
                 beta,
                 req.max_capital,
                 balance_wvega=req.balance_wvega,
+                rv_iv_ratio=req.rv_iv_ratio,
+                robust_policy=req.robust_policy,
             )
         )
     if req.mode in ("all", "triple_exp"):
         all_results.extend(
             search_triple_expiration(
-                by_exp, spot, curve, req.hold_days, beta, req.max_capital
+                by_exp,
+                spot,
+                curve,
+                req.hold_days,
+                beta,
+                req.max_capital,
+                rv_iv_ratio=req.rv_iv_ratio,
+                robust_policy=req.robust_policy,
             )
         )
     if req.mode in ("all", "flyagonal"):
         all_results.extend(
             search_flyagonal_flydagonal(
-                by_exp, spot, curve, req.hold_days, beta, req.max_capital
+                by_exp,
+                spot,
+                curve,
+                req.hold_days,
+                beta,
+                req.max_capital,
+                rv_iv_ratio=req.rv_iv_ratio,
+                robust_policy=req.robust_policy,
             )
         )
     if req.mode in ("all", "milp"):
         all_results.extend(
             search_milp_structures(
-                by_exp, spot, curve, req.hold_days, beta, req.max_capital
+                by_exp,
+                spot,
+                curve,
+                req.hold_days,
+                beta,
+                req.max_capital,
+                rv_iv_ratio=req.rv_iv_ratio,
+                robust_policy=req.robust_policy,
             )
         )
 
@@ -291,6 +316,8 @@ async def api_scan(req: ScanRequest) -> dict:
         "fallback_warning": fallback_warn,
         "spot_vol_beta": beta,
         "spot_vol_beta_default": default_spot_vol_beta(sym),
+        "rv_iv_ratio": req.rv_iv_ratio,
+        "robust_policy": req.robust_policy,
         "time_anchor": market_anchor().isoformat(),
         "contracts_loaded": len(contracts),
         "expirations": term_summary,

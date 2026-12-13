@@ -265,7 +265,7 @@ class ForwardCurve:
                     "implied_div_dte": round(v.implied_div_dte, 4) if v.implied_div_dte is not None else None,
                     "implied_div_amount": round(v.implied_div_amount, 4),
                     "cumulative_div_amount": round(v.cumulative_div_amount, 4),
-                    "atm_iv": round(v.atm_iv, 4),
+                    "atm_iv": round(v.atm_iv, 6),
                 }
                 for k, v in self.by_exp.items()
             },
@@ -321,6 +321,8 @@ class OptionContract:
     oi: int = 500
     volume: int = 100
     forward: float = 0.0
+    volga: float = 0.0
+    vanna: float = 0.0
     quote_ts: Optional[str] = None
     underlying_ts: Optional[str] = None
     quote_age_sec: Optional[float] = None
@@ -347,6 +349,8 @@ class OptionContract:
             "gamma": round(self.gamma, 5),
             "theta": round(self.theta, 4),
             "vega": round(self.vega, 4),
+            "volga": round(self.volga, 5),
+            "vanna": round(self.vanna, 5),
             "weighted_vega": round(self.weighted_vega, 4),
             "oi": int(self.oi),
             "volume": int(self.volume),
@@ -506,7 +510,7 @@ def black76_price_vec(
     return np.maximum(0.0, np.where(T <= 1e-7, intrinsic, val))
 
 
-def black76_greeks_scalar(
+def black76_full_greeks_scalar(
     F: float,
     K: float,
     dte: float,
@@ -515,10 +519,10 @@ def black76_greeks_scalar(
     r: float = RISK_FREE_RATE,
     dF_dS: float = 1.0,
     carry_rate: float = RISK_FREE_RATE,
-) -> Tuple[float, float, float, float, float]:
+) -> Tuple[float, float, float, float, float, float, float]:
     """
-    Analytical Black-76 price and spot-referenced Greeks:
-    Returns (price, delta_spot, gamma_spot, theta_per_day, vega_per_1pct).
+    Analytical Black-76 price and spot-referenced Greeks including Volga (Vomma) & Vanna:
+    Returns (price, delta_spot, gamma_spot, theta_per_day, vega_per_1pct, volga_per_1pct_sq, vanna_per_1pct).
     """
     is_call = right == "C"
     if dte <= 1e-6:
@@ -527,7 +531,7 @@ def black76_greeks_scalar(
             delta = 1.0 if F > K else (0.5 if abs(F - K) < 1e-6 else 0.0)
         else:
             delta = -1.0 if F < K else (-0.5 if abs(F - K) < 1e-6 else 0.0)
-        return intrinsic, delta, 0.0, 0.0, 0.0
+        return intrinsic, delta, 0.0, 0.0, 0.0, 0.0, 0.0
 
     T = max(dte, 1e-5) / 365.0
     sig = max(sigma, 1e-4)
@@ -557,9 +561,29 @@ def black76_greeks_scalar(
     # Time derivative holding spot constant: dV/dT = -r*V + disc*F*sig*pdf(d1)/(2*sqrt_T) + dV/dF * (carry_rate * F)
     dV_dT = -r * price + disc * (F_safe * sig * pdf_d1) / (2.0 * sqrt_T) + dV_dF * (carry_rate * F_safe)
     theta_per_day = -dV_dT / 365.0
-    vega_per_1pct = (disc * F_safe * pdf_d1 * sqrt_T) / 100.0
+    vega_raw = disc * F_safe * pdf_d1 * sqrt_T
+    vega_per_1pct = vega_raw / 100.0
+    volga_per_1pct_sq = (vega_raw * d1 * d2 / sig) / 10000.0
+    vanna_per_1pct = (-disc * pdf_d1 * (d2 / sig) * dF_dS) / 100.0
 
-    return price, delta_spot, gamma_spot, theta_per_day, vega_per_1pct
+    return price, delta_spot, gamma_spot, theta_per_day, vega_per_1pct, volga_per_1pct_sq, vanna_per_1pct
+
+
+def black76_greeks_scalar(
+    F: float,
+    K: float,
+    dte: float,
+    sigma: float,
+    right: str,
+    r: float = RISK_FREE_RATE,
+    dF_dS: float = 1.0,
+    carry_rate: float = RISK_FREE_RATE,
+) -> Tuple[float, float, float, float, float]:
+    """
+    Analytical Black-76 price and spot-referenced Greeks:
+    Returns (price, delta_spot, gamma_spot, theta_per_day, vega_per_1pct).
+    """
+    return black76_full_greeks_scalar(F, K, dte, sigma, right, r, dF_dS, carry_rate)[:5]
 
 
 def solve_black76_iv(
@@ -749,7 +773,7 @@ def calibrate_chain_black76(
         for c in opts:
             c.forward = info.forward
             iv_solved = solve_black76_iv(c.mid, info.forward, c.strike, info.T, c.right, r, c.iv)
-            _, delta, gamma, theta, vega = black76_greeks_scalar(
+            _, delta, gamma, theta, vega, volga, vanna = black76_full_greeks_scalar(
                 info.forward,
                 c.strike,
                 info.dte,
@@ -764,6 +788,8 @@ def calibrate_chain_black76(
             c.gamma = gamma
             c.theta = theta
             c.vega = vega
+            c.volga = volga
+            c.vanna = vanna
 
         atm_opt = min(opts, key=lambda o: abs(o.strike - info.forward))
         info.atm_iv = atm_opt.iv
@@ -1012,12 +1038,16 @@ def price_structure_grid(
     custom_entry_cost: Optional[float] = None,
     trading_hours_only: bool = False,
     time_anchor: Optional[datetime] = None,
+    front_iv_shift: float = 0.0,
+    back_iv_shift: float = 0.0,
+    put_iv_shift: float = 0.0,
+    call_iv_shift: float = 0.0,
 ) -> np.ndarray:
     """
     Computes realistic P&L across S_grid at T + days_forward using Implied-Forward Black-76:
       - Per-expiration forward projection F_e(S, days_forward) accounting for crossed dividends
       - Spot-vol correlation beta scaled by min(1.6, sqrt(30 / max(DTE, 5)))
-      - Optional term-structure tilt (shifts front IV relative to back IV)
+      - Optional term-structure tilt, tenor twist (front/back IV shifts), and skew (put/call IV shifts)
       - Entry/exit bid-ask slippage
     """
     if custom_entry_cost is not None:
@@ -1037,6 +1067,7 @@ def price_structure_grid(
     min_dte = min(dtes) if dtes else 1.0
     max_dte = max(dtes) if dtes else 30.0
     dte_span = max(max_dte - min_dte, 1.0)
+    multi_exp = len(set(dtes)) > 1
     front_dte, front_atm_iv = front_reference(legs, curve, per_leg_iv_offsets)
 
     for c, q in legs:
@@ -1052,8 +1083,12 @@ def price_structure_grid(
         )
 
         term_mult = min(1.6, math.sqrt(30.0 / max(c.dte, 5.0)))
+        w_exp = (c.dte - min_dte) / dte_span if multi_exp else 0.0
         # Term tilt: +tilt raises front-month IV and lowers back-month IV linearly across structure span
-        tilt_weight = 1.0 - 2.0 * ((c.dte - min_dte) / dte_span) if len(set(dtes)) > 1 else 0.0
+        tilt_weight = 1.0 - 2.0 * w_exp if multi_exp else 0.0
+        tenor_shift = (front_iv_shift * (1.0 - w_exp) + back_iv_shift * w_exp) if multi_exp else 0.0
+        skew_shift = put_iv_shift if c.right == "P" else call_iv_shift
+
         leg_offset = per_leg_iv_offsets.get(c.symbol, 0.0) if per_leg_iv_offsets else 0.0
         back_atm_iv = (
             curve.by_exp[c.expiration].atm_iv
@@ -1069,7 +1104,13 @@ def price_structure_grid(
             back_atm_iv=back_atm_iv,
         )
 
-        iv_delta = (spot_vol_beta * rel_move) * term_mult + manual_iv_shift + term_tilt * tilt_weight
+        iv_delta = (
+            (spot_vol_beta * rel_move) * term_mult
+            + manual_iv_shift
+            + term_tilt * tilt_weight
+            + tenor_shift
+            + skew_shift
+        )
         sig_grid = np.clip(base_iv + iv_delta, 0.01, 2.50)
 
         is_c = np.full_like(S_grid, c.right == "C", dtype=bool)
@@ -1088,8 +1129,598 @@ def price_structure_grid(
     return total_val - entry_cost
 
 
+def _make_structure_scalar_and_grid_eval(
+    legs: Sequence[Tuple[OptionContract, int]],
+    spot: float,
+    days_forward: float,
+    curve: Optional[ForwardCurve] = None,
+    spot_vol_beta: float = -1.2,
+    manual_iv_shift: float = 0.0,
+    term_tilt: float = 0.0,
+    entry_slippage_frac: float = 0.30,
+    exit_slippage_frac: float = 0.15,
+    front_iv_shift: float = 0.0,
+    back_iv_shift: float = 0.0,
+    put_iv_shift: float = 0.0,
+    call_iv_shift: float = 0.0,
+    trading_hours_only: bool = False,
+    time_anchor: Optional[datetime] = None,
+):
+    """Precomputes leg invariants for ultra-fast scalar Brent root-finding & vectorized evaluation."""
+    r = curve.risk_free_rate if curve else RISK_FREE_RATE
+    active = [(c, int(q)) for c, q in legs if int(q) != 0]
+    dtes = [c.dte for c, _ in active]
+    min_dte = min(dtes) if dtes else 1.0
+    max_dte = max(dtes) if dtes else 30.0
+    dte_span = max(max_dte - min_dte, 1.0)
+    multi_exp = len(set(dtes)) > 1
+    front_dte, front_atm_iv = front_reference(active, curve)
+
+    entry_cost = 0.0
+    leg_pre = []
+    for c, q in active:
+        half_sp = max(0.0, (c.ask - c.bid) * 0.5)
+        fill = c.mid + (entry_slippage_frac * half_sp if q > 0 else -entry_slippage_frac * half_sp)
+        entry_cost += q * fill * 100.0
+
+        eff_days_fwd = effective_decay_days(days_forward, c.dte, trading_hours_only, time_anchor)
+        rem_dte = max(c.dte - eff_days_fwd, 0.0)
+        rem_T = rem_dte / 365.0
+        term_mult = min(1.6, math.sqrt(30.0 / max(c.dte, 5.0)))
+        w_exp = (c.dte - min_dte) / dte_span if multi_exp else 0.0
+        tilt_weight = 1.0 - 2.0 * w_exp if multi_exp else 0.0
+        tenor_shift = (front_iv_shift * (1.0 - w_exp) + back_iv_shift * w_exp) if multi_exp else 0.0
+        skew_shift = put_iv_shift if c.right == "P" else call_iv_shift
+        back_atm_iv = (
+            curve.by_exp[c.expiration].atm_iv
+            if (curve is not None and c.expiration in curve.by_exp and curve.by_exp[c.expiration].atm_iv > 0)
+            else None
+        )
+        base_iv = forward_variance_conserved_iv(
+            c.iv, c.dte, front_dte, front_atm_iv, eff_days_fwd, back_atm_iv=back_atm_iv
+        )
+        const_shift = manual_iv_shift + term_tilt * tilt_weight + tenor_shift + skew_shift
+        exit_drag = max(0.0, (c.ask - c.bid) * exit_slippage_frac) if rem_dte > 1e-6 else 0.0
+        leg_pre.append((c, q, rem_T, term_mult, base_iv, const_shift, exit_drag))
+
+    inv_spot = 1.0 / max(spot, 1e-4)
+
+    def eval_scalar(S: float) -> float:
+        rel_move = (S - spot) * inv_spot
+        total_val = 0.0
+        for c, q, rem_T, term_mult, base_iv, const_shift, exit_drag in leg_pre:
+            F = (
+                float(curve.project_forward(c.expiration, S, days_forward))
+                if curve is not None
+                else S * math.exp(r * rem_T)
+            )
+            sig = min(2.50, max(0.01, base_iv + (spot_vol_beta * rel_move) * term_mult + const_shift))
+            p = black76_price_scalar(F, c.strike, rem_T, sig, c.right, r)
+            p_adj = max(0.0, p - exit_drag if q > 0 else p + exit_drag)
+            total_val += q * p_adj * 100.0
+        return total_val - entry_cost
+
+    def eval_grid(S_grid: np.ndarray) -> np.ndarray:
+        return price_structure_grid(
+            active,
+            spot,
+            S_grid,
+            days_forward,
+            curve=curve,
+            spot_vol_beta=spot_vol_beta,
+            manual_iv_shift=manual_iv_shift,
+            term_tilt=term_tilt,
+            entry_slippage_frac=entry_slippage_frac,
+            exit_slippage_frac=exit_slippage_frac,
+            custom_entry_cost=entry_cost,
+            trading_hours_only=trading_hours_only,
+            time_anchor=time_anchor,
+            front_iv_shift=front_iv_shift,
+            back_iv_shift=back_iv_shift,
+            put_iv_shift=put_iv_shift,
+            call_iv_shift=call_iv_shift,
+        )
+
+    return eval_scalar, eval_grid
+
+
 # =============================================================================
-# 6. AUTOMATED 6-GATE "TRUTH AUDIT" ENGINE
+# 5B. EXACT BRENT ROOT-FINDING, TWO-SIDED ATM GEOMETRY, SCENARIOS & QUADRATURE
+# =============================================================================
+
+def brent_root(
+    fn,
+    a: float,
+    b: float,
+    fa: float,
+    fb: float,
+    tol: float = 1e-4,
+    max_iter: int = 36,
+) -> float:
+    """Safeguarded Brent-Dekker root finder on bracket [a, b] where fa * fb <= 0."""
+    if abs(fa) <= 1e-12:
+        return float(a)
+    if abs(fb) <= 1e-12:
+        return float(b)
+    if abs(fa) < abs(fb):
+        a, b = b, a
+        fa, fb = fb, fa
+    c = a
+    fc = fa
+    mflag = True
+    d = b - a
+    for _ in range(max_iter):
+        if abs(fb) <= 1e-9 or abs(b - a) <= tol:
+            return float(b)
+        if fa != fc and fb != fc:
+            s = (
+                (a * fb * fc) / ((fa - fb) * (fa - fc))
+                + (b * fa * fc) / ((fb - fa) * (fb - fc))
+                + (c * fa * fb) / ((fc - fa) * (fc - fb))
+            )
+        else:
+            s = b - fb * (b - a) / (fb - fa)
+
+        cond1 = not ((3.0 * a + b) / 4.0 < s < b or b < s < (3.0 * a + b) / 4.0)
+        cond2 = mflag and abs(s - b) >= abs(b - c) * 0.5
+        cond3 = (not mflag) and abs(s - b) >= abs(c - d) * 0.5
+        cond4 = mflag and abs(b - c) < tol
+        cond5 = (not mflag) and abs(c - d) < tol
+        if cond1 or cond2 or cond3 or cond4 or cond5:
+            s = 0.5 * (a + b)
+            mflag = True
+        else:
+            mflag = False
+
+        fs = float(fn(s))
+        d = c
+        c = b
+        fc = fb
+        if fa * fs < 0.0:
+            b = s
+            fb = fs
+        else:
+            a = s
+            fa = fs
+        if abs(fa) < abs(fb):
+            a, b = b, a
+            fa, fb = fb, fa
+    return float(b)
+
+
+def find_atm_profit_interval(
+    eval_fn,
+    spot: float,
+    lo_init: float,
+    hi_init: float,
+    n_side: int = 24,
+    grid_eval_fn=None,
+) -> dict:
+    """
+    Finds the connected profitable interval [L, U] containing spot using bracketed Brent root-finding.
+    If PnL(spot) <= 0, returns zero buffers (never picks a remote green island).
+    If a boundary stays positive past [lo_init, hi_init], expands the domain once; if still
+    positive, marks lower_censored / upper_censored = True rather than faking a breakeven.
+    """
+    atm_pnl = float(eval_fn(spot))
+    if atm_pnl <= 0.0:
+        return {
+            "atm_profitable": False,
+            "atm_pnl": atm_pnl,
+            "lower_be": None,
+            "upper_be": None,
+            "lower_censored": False,
+            "upper_censored": False,
+            "lower_bound": spot,
+            "upper_bound": spot,
+            "downside_buffer_pct": 0.0,
+            "upside_buffer_pct": 0.0,
+            "symmetric_atm_buffer_pct": 0.0,
+            "total_width_pct": 0.0,
+            "buffer_asymmetry": 0.0,
+        }
+
+    lo_clamped = max(0.25, min(lo_init, spot * 0.99))
+    hi_clamped = max(hi_init, spot * 1.01)
+
+    left_pts = np.linspace(spot, lo_clamped, n_side + 1)
+    right_pts = np.linspace(spot, hi_clamped, n_side + 1)
+    if grid_eval_fn is not None:
+        left_vals = grid_eval_fn(left_pts[1:])
+        right_vals = grid_eval_fn(right_pts[1:])
+    else:
+        left_vals = np.array([eval_fn(float(x)) for x in left_pts[1:]], dtype=float)
+        right_vals = np.array([eval_fn(float(x)) for x in right_pts[1:]], dtype=float)
+
+    # Walk left from spot
+    lower_be: Optional[float] = None
+    lower_censored = False
+    lower_bound = lo_clamped
+    prev_x = spot
+    prev_f = atm_pnl
+    for x, fx in zip(left_pts[1:], left_vals):
+        xf = float(x)
+        fxf = float(fx)
+        if fxf <= 0.0:
+            lower_be = brent_root(eval_fn, xf, prev_x, fxf, prev_f)
+            lower_bound = lower_be
+            break
+        prev_x, prev_f = xf, fxf
+
+    if lower_be is None:
+        lo_exp = max(0.25, min(lo_clamped * 0.5, spot - 2.0 * (spot - lo_clamped)))
+        if lo_exp < lo_clamped - 1e-4:
+            exp_pts = np.linspace(lo_clamped, lo_exp, 17)[1:]
+            exp_vals = grid_eval_fn(exp_pts) if grid_eval_fn is not None else [eval_fn(float(x)) for x in exp_pts]
+            prev_x = lo_clamped
+            prev_f = float(left_vals[-1])
+            for x, fx in zip(exp_pts, exp_vals):
+                xf, fxf = float(x), float(fx)
+                if fxf <= 0.0:
+                    lower_be = brent_root(eval_fn, xf, prev_x, fxf, prev_f)
+                    lower_bound = lower_be
+                    break
+                prev_x, prev_f = xf, fxf
+        if lower_be is None:
+            lower_censored = True
+            lower_bound = lo_exp
+
+    # Walk right from spot
+    upper_be: Optional[float] = None
+    upper_censored = False
+    upper_bound = hi_clamped
+    prev_x = spot
+    prev_f = atm_pnl
+    for x, fx in zip(right_pts[1:], right_vals):
+        xf = float(x)
+        fxf = float(fx)
+        if fxf <= 0.0:
+            upper_be = brent_root(eval_fn, prev_x, xf, prev_f, fxf)
+            upper_bound = upper_be
+            break
+        prev_x, prev_f = xf, fxf
+
+    if upper_be is None:
+        hi_exp = max(hi_clamped * 1.5, spot + 2.0 * (hi_clamped - spot))
+        exp_pts = np.linspace(hi_clamped, hi_exp, 17)[1:]
+        exp_vals = grid_eval_fn(exp_pts) if grid_eval_fn is not None else [eval_fn(float(x)) for x in exp_pts]
+        prev_x = hi_clamped
+        prev_f = float(right_vals[-1])
+        for x, fx in zip(exp_pts, exp_vals):
+            xf, fxf = float(x), float(fx)
+            if fxf <= 0.0:
+                upper_be = brent_root(eval_fn, prev_x, xf, prev_f, fxf)
+                upper_bound = upper_be
+                break
+            prev_x, prev_f = xf, fxf
+        if upper_be is None:
+            upper_censored = True
+            upper_bound = hi_exp
+
+    downside_buf = max(0.0, (spot - lower_bound) / spot * 100.0)
+    upside_buf = max(0.0, (upper_bound - spot) / spot * 100.0)
+    sym_buf = min(downside_buf, upside_buf)
+    total_w = downside_buf + upside_buf
+    asym = abs(upside_buf - downside_buf) / max(total_w, 1e-9)
+
+    return {
+        "atm_profitable": True,
+        "atm_pnl": atm_pnl,
+        "lower_be": lower_be,
+        "upper_be": upper_be,
+        "lower_censored": lower_censored,
+        "upper_censored": upper_censored,
+        "lower_bound": lower_bound,
+        "upper_bound": upper_bound,
+        "downside_buffer_pct": downside_buf,
+        "upside_buffer_pct": upside_buf,
+        "symmetric_atm_buffer_pct": sym_buf,
+        "total_width_pct": total_w,
+        "buffer_asymmetry": asym,
+    }
+
+
+def extract_green_intervals_and_breakevens(
+    eval_fn,
+    S_grid: np.ndarray,
+    pnl_grid: np.ndarray,
+    spot: float,
+    atm_info: dict,
+) -> Tuple[List[dict], List[float]]:
+    """
+    Finds all disjoint positive profit intervals and Brent-refined breakevens across S_grid.
+    Uncrossed outer boundaries are marked lower_censored/upper_censored rather than emitted as breakevens.
+    """
+    n = len(S_grid)
+    if n < 2:
+        return [], []
+
+    roots: List[float] = []
+    for i in range(n - 1):
+        y1 = float(pnl_grid[i])
+        y2 = float(pnl_grid[i + 1])
+        if (y1 <= 0.0 and y2 > 0.0) or (y1 >= 0.0 and y2 < 0.0):
+            r = brent_root(eval_fn, float(S_grid[i]), float(S_grid[i + 1]), y1, y2)
+            if not roots or abs(r - roots[-1]) > 1e-3:
+                roots.append(r)
+
+    # Check left/right outer boundaries if grid starts or ends positive
+    left_root: Optional[float] = None
+    left_censored = False
+    if float(pnl_grid[0]) > 0.0:
+        if atm_info.get("atm_profitable") and (not roots or spot <= roots[0]):
+            left_root = atm_info["lower_be"]
+            left_censored = bool(atm_info["lower_censored"])
+        else:
+            lo_start = float(S_grid[0])
+            lo_exp = max(0.25, min(lo_start * 0.5, spot - 2.0 * (spot - lo_start)))
+            if lo_exp < lo_start - 1e-4:
+                prev_x, prev_f = lo_start, float(pnl_grid[0])
+                for x in np.linspace(lo_start, lo_exp, 17)[1:]:
+                    xf = float(x)
+                    fxf = float(eval_fn(xf))
+                    if fxf <= 0.0:
+                        left_root = brent_root(eval_fn, xf, prev_x, fxf, prev_f)
+                        break
+                    prev_x, prev_f = xf, fxf
+            if left_root is None:
+                left_censored = True
+
+    right_root: Optional[float] = None
+    right_censored = False
+    if float(pnl_grid[-1]) > 0.0:
+        if atm_info.get("atm_profitable") and (not roots or spot >= roots[-1]):
+            right_root = atm_info["upper_be"]
+            right_censored = bool(atm_info["upper_censored"])
+        else:
+            hi_start = float(S_grid[-1])
+            hi_exp = max(hi_start * 1.5, spot + 2.0 * (hi_start - spot))
+            prev_x, prev_f = hi_start, float(pnl_grid[-1])
+            for x in np.linspace(hi_start, hi_exp, 17)[1:]:
+                xf = float(x)
+                fxf = float(eval_fn(xf))
+                if fxf <= 0.0:
+                    right_root = brent_root(eval_fn, prev_x, xf, prev_f, fxf)
+                    break
+                prev_x, prev_f = xf, fxf
+            if right_root is None:
+                right_censored = True
+
+    all_roots = sorted(
+        ([left_root] if left_root is not None else [])
+        + roots
+        + ([right_root] if right_root is not None else [])
+    )
+    dedup_roots: List[float] = []
+    for r in all_roots:
+        if not dedup_roots or abs(r - dedup_roots[-1]) > 1e-3:
+            dedup_roots.append(r)
+
+    # Reconstruct disjoint positive intervals using midpoint sign checks
+    lo_edge = min(float(S_grid[0]), dedup_roots[0] - 1.0) if dedup_roots else float(S_grid[0])
+    hi_edge = max(float(S_grid[-1]), dedup_roots[-1] + 1.0) if dedup_roots else float(S_grid[-1])
+    pts = [lo_edge] + dedup_roots + [hi_edge]
+    green_intervals: List[dict] = []
+    for idx in range(len(pts) - 1):
+        a, b = pts[idx], pts[idx + 1]
+        if b - a <= 1e-5:
+            continue
+        mid_x = 0.5 * (a + b)
+        if float(eval_fn(mid_x)) > 0.0:
+            is_left_open = idx == 0 and left_censored
+            is_right_open = idx == len(pts) - 2 and right_censored
+            lo_val = None if is_left_open else a
+            hi_val = None if is_right_open else b
+            contains = (lo_val is None or lo_val <= spot) and (hi_val is None or spot <= hi_val)
+            green_intervals.append(
+                {
+                    "lower": round(lo_val, 4) if lo_val is not None else None,
+                    "upper": round(hi_val, 4) if hi_val is not None else None,
+                    "lower_censored": is_left_open,
+                    "upper_censored": is_right_open,
+                    "contains_spot": contains,
+                }
+            )
+
+    return green_intervals, [round(r, 4) for r in dedup_roots]
+
+
+def compute_scenario_matrix(
+    legs: Sequence[Tuple[OptionContract, int]],
+    spot: float,
+    curve: Optional[ForwardCurve],
+    eval_days: float,
+    spot_vol_beta: float,
+    sd1_move: float,
+    lo_init: float,
+    hi_init: float,
+    symbol: str = "",
+    robust_policy: str = "iv_robust",
+    trading_hours_only: bool = False,
+    time_anchor: Optional[datetime] = None,
+) -> dict:
+    """
+    Evaluates 10 factorized surface & execution stress scenarios individually and computes
+    the Robust ATM Profit Interval Intersection [max_j L_j, min_j U_j].
+    """
+    ref_beta = spot_vol_beta if abs(spot_vol_beta) > 1e-6 else default_spot_vol_beta(symbol)
+    shock_vol = 0.015 * abs(ref_beta)
+
+    specs = [
+        ("baseline", "Baseline", dict(beta=spot_vol_beta, iv=0.0, f_iv=0.0, b_iv=0.0, p_iv=0.0, c_iv=0.0, ent=0.30, ext=0.15, s_eval=spot)),
+        ("iv_up_3", "IV +3%", dict(beta=spot_vol_beta, iv=0.03, f_iv=0.0, b_iv=0.0, p_iv=0.0, c_iv=0.0, ent=0.30, ext=0.15, s_eval=spot)),
+        ("iv_dn_3", "IV -3%", dict(beta=spot_vol_beta, iv=-0.03, f_iv=0.0, b_iv=0.0, p_iv=0.0, c_iv=0.0, ent=0.30, ext=0.15, s_eval=spot)),
+        ("twist_front_up", "Twist +3F/-1B", dict(beta=spot_vol_beta, iv=0.0, f_iv=0.03, b_iv=-0.01, p_iv=0.0, c_iv=0.0, ent=0.30, ext=0.15, s_eval=spot)),
+        ("twist_front_dn", "Twist -3F/+1B", dict(beta=spot_vol_beta, iv=0.0, f_iv=-0.03, b_iv=0.01, p_iv=0.0, c_iv=0.0, ent=0.30, ext=0.15, s_eval=spot)),
+        ("skew_steepen", "Skew Steepen", dict(beta=spot_vol_beta, iv=0.0, f_iv=0.0, b_iv=0.0, p_iv=0.02, c_iv=-0.01, ent=0.30, ext=0.15, s_eval=spot)),
+        ("skew_flatten", "Skew Flatten", dict(beta=spot_vol_beta, iv=0.0, f_iv=0.0, b_iv=0.0, p_iv=-0.02, c_iv=0.01, ent=0.30, ext=0.15, s_eval=spot)),
+        ("spot_dn_vol_up", "Spot -1σ / IV Up", dict(beta=ref_beta, iv=shock_vol, f_iv=0.0, b_iv=0.0, p_iv=0.0, c_iv=0.0, ent=0.30, ext=0.15, s_eval=max(0.5, spot - sd1_move))),
+        ("spot_up_vol_dn", "Spot +1σ / IV Dn", dict(beta=ref_beta, iv=-shock_vol, f_iv=0.0, b_iv=0.0, p_iv=0.0, c_iv=0.0, ent=0.30, ext=0.15, s_eval=spot + sd1_move)),
+        ("exec_cost_stress", "Exec Cost 50/25", dict(beta=spot_vol_beta, iv=0.0, f_iv=0.0, b_iv=0.0, p_iv=0.0, c_iv=0.0, ent=0.50, ext=0.25, s_eval=spot)),
+    ]
+
+    scenarios: List[dict] = []
+    baseline_atm_pnl: Optional[float] = None
+    raw_intervals: List[dict] = []
+
+    for sid, label, p in specs:
+        fn_s, fn_g = _make_structure_scalar_and_grid_eval(
+            legs=legs,
+            spot=spot,
+            days_forward=eval_days,
+            curve=curve,
+            spot_vol_beta=p["beta"],
+            manual_iv_shift=p["iv"],
+            entry_slippage_frac=p["ent"],
+            exit_slippage_frac=p["ext"],
+            front_iv_shift=p["f_iv"],
+            back_iv_shift=p["b_iv"],
+            put_iv_shift=p["p_iv"],
+            call_iv_shift=p["c_iv"],
+            trading_hours_only=trading_hours_only,
+            time_anchor=time_anchor,
+        )
+        ivl = find_atm_profit_interval(fn_s, spot, lo_init, hi_init, n_side=24, grid_eval_fn=fn_g)
+        if baseline_atm_pnl is None:
+            baseline_atm_pnl = ivl["atm_pnl"]
+        scen_pnl = ivl["atm_pnl"] if abs(p["s_eval"] - spot) < 1e-9 else float(fn_s(p["s_eval"]))
+        raw_intervals.append(ivl)
+        scenarios.append(
+            {
+                "id": sid,
+                "label": label,
+                "atm_pnl": round(ivl["atm_pnl"], 2),
+                "delta_from_baseline": round(ivl["atm_pnl"] - baseline_atm_pnl, 2),
+                "scenario_pnl": round(scen_pnl, 2),
+                "shock_spot": round(p["s_eval"], 2),
+                "lower_be": round(ivl["lower_be"], 2) if ivl["lower_be"] is not None else None,
+                "upper_be": round(ivl["upper_be"], 2) if ivl["upper_be"] is not None else None,
+                "lower_censored": bool(ivl["lower_censored"]),
+                "upper_censored": bool(ivl["upper_censored"]),
+                "downside_buffer_pct": round(ivl["downside_buffer_pct"], 2),
+                "upside_buffer_pct": round(ivl["upside_buffer_pct"], 2),
+                "symmetric_buffer_pct": round(ivl["symmetric_atm_buffer_pct"], 2),
+                "passes_atm": bool(ivl["atm_profitable"]),
+            }
+        )
+
+    # Intersection across all scenarios where ATM must remain profitable
+    if all(s["passes_atm"] for s in scenarios):
+        l_robust = max(ivl["lower_bound"] for ivl in raw_intervals)
+        u_robust = min(ivl["upper_bound"] for ivl in raw_intervals)
+        if l_robust < spot < u_robust:
+            rob_dn = (spot - l_robust) / spot * 100.0
+            rob_up = (u_robust - spot) / spot * 100.0
+            rob_sym = min(rob_dn, rob_up)
+            rob_l_cens = all(ivl["lower_censored"] for ivl in raw_intervals)
+            rob_u_cens = all(ivl["upper_censored"] for ivl in raw_intervals)
+            rob_l_be = None if rob_l_cens else round(l_robust, 2)
+            rob_u_be = None if rob_u_cens else round(u_robust, 2)
+        else:
+            rob_dn = rob_up = rob_sym = 0.0
+            rob_l_cens = rob_u_cens = False
+            rob_l_be = rob_u_be = None
+    else:
+        rob_dn = rob_up = rob_sym = 0.0
+        rob_l_cens = rob_u_cens = False
+        rob_l_be = rob_u_be = None
+
+    return {
+        "scenarios": scenarios,
+        "robust_policy": robust_policy,
+        "robust_atm_buffer_pct": round(rob_sym, 2),
+        "robust_downside_buffer_pct": round(rob_dn, 2),
+        "robust_upside_buffer_pct": round(rob_up, 2),
+        "robust_lower_be": rob_l_be,
+        "robust_upper_be": rob_u_be,
+        "robust_lower_censored": rob_l_cens,
+        "robust_upper_censored": rob_u_cens,
+        "scenarios_passing_atm": sum(1 for s in scenarios if s["passes_atm"]),
+    }
+
+
+def integrate_distribution_metrics(
+    S_grid: np.ndarray,
+    pnl_grid: np.ndarray,
+    spot: float,
+    sigma_dist: float,
+    T_eval: float,
+    green_intervals: List[dict],
+    drift: float = 0.0,
+) -> dict:
+    """
+    Integrates expected value (Composite Simpson quadrature on lognormal density),
+    modelled POP (exact analytical lognormal CDF across Brent-refined green intervals),
+    and 5% Expected Shortfall (tail CVaR).
+    """
+    n = len(S_grid)
+    sig = max(sigma_dist, 0.03)
+    sqrt_T = math.sqrt(max(T_eval, 1e-6))
+    sig_sqrt_T = sig * sqrt_T
+
+    dS = (float(S_grid[-1]) - float(S_grid[0])) / max(n - 1, 1)
+    simp_w = np.ones(n, dtype=float)
+    if n >= 3 and n % 2 == 1:
+        simp_w[1:-1:2] = 4.0
+        simp_w[2:-2:2] = 2.0
+    elif n >= 2:
+        simp_w[1:-1] = 2.0
+    simp_w *= dS / (3.0 if (n >= 3 and n % 2 == 1) else 2.0)
+
+    z = (np.log(S_grid / spot) - (drift - 0.5 * sig * sig) * T_eval) / sig_sqrt_T
+    pdf = norm_pdf(z) / (S_grid * sig_sqrt_T)
+    raw_mass = simp_w * pdf
+    mass_sum = float(np.sum(raw_mass))
+    probs = raw_mass / mass_sum if mass_sum > 0 else np.full(n, 1.0 / n)
+
+    ev = float(np.sum(probs * pnl_grid))
+
+    # Analytical lognormal CDF across exact green intervals
+    pop_prob = 0.0
+    for ivl in green_intervals:
+        lo_v = ivl.get("lower")
+        hi_v = ivl.get("upper")
+        if ivl.get("lower_censored") or lo_v is None:
+            cdf_lo = 0.0
+        else:
+            z_lo = (math.log(max(lo_v, 1e-6) / spot) - (drift - 0.5 * sig * sig) * T_eval) / sig_sqrt_T
+            cdf_lo = norm_cdf_scalar(z_lo)
+        if ivl.get("upper_censored") or hi_v is None:
+            cdf_hi = 1.0
+        else:
+            z_hi = (math.log(max(hi_v, 1e-6) / spot) - (drift - 0.5 * sig * sig) * T_eval) / sig_sqrt_T
+            cdf_hi = norm_cdf_scalar(z_hi)
+        pop_prob += max(0.0, cdf_hi - cdf_lo)
+    pop_pct = min(99.99, max(0.0, pop_prob * 100.0))
+
+    # 5% Expected Shortfall (tail CVaR)
+    order = np.argsort(pnl_grid)
+    sorted_pnl = pnl_grid[order]
+    sorted_p = probs[order]
+    alpha = 0.05
+    cum_p = 0.0
+    tail_sum = 0.0
+    for val, p in zip(sorted_pnl, sorted_p):
+        if cum_p + p <= alpha:
+            tail_sum += float(val) * float(p)
+            cum_p += float(p)
+        else:
+            rem_p = alpha - cum_p
+            if rem_p > 0.0:
+                tail_sum += float(val) * rem_p
+                cum_p = alpha
+            break
+    es_5pct = tail_sum / cum_p if cum_p > 1e-9 else float(sorted_pnl[0])
+
+    return {
+        "ev": ev,
+        "pop_pct": pop_pct,
+        "expected_shortfall_5pct": es_5pct,
+    }
+
+
+# =============================================================================
+# 6. AUTOMATED 7-GATE "TRUTH AUDIT" ENGINE
 # =============================================================================
 
 def run_truth_audit(
@@ -1103,14 +1734,54 @@ def run_truth_audit(
     buffer_pct: float,
     lower_trigger: Optional[float],
     upper_trigger: Optional[float],
+    symmetric_atm_buffer_pct: Optional[float] = None,
+    robust_atm_buffer_pct: Optional[float] = None,
+    physical_ev: Optional[float] = None,
+    fair_ev_rn: Optional[float] = None,
+    expected_shortfall_5pct: Optional[float] = None,
+    rv_iv_ratio: float = 1.0,
+    scenario_matrix: Optional[Sequence[dict]] = None,
+    net_volga: float = 0.0,
+    net_vanna: float = 0.0,
+    net_wvega: float = 0.0,
+    robust_policy: str = "iv_robust",
+    min_buf_pct: float = 0.75,
 ) -> dict:
     """
-    Runs the 6 mandatory quantitative truth gates and returns structured PASS | WARN | FAIL
+    Runs the 7 mandatory quantitative truth gates and returns structured PASS | WARN | FAIL
     verdicts + human-readable mathematical explanations.
+    Hard rules:
+      - Negative declared net EV (physical_ev <= 0) can NEVER receive PASS.
+      - Red ATM core (pnl_atm <= 0) or symmetric_atm_buffer_pct < min_buf_pct fails atm_core_buffer.
     """
     gates: List[dict] = []
 
-    # 1. Parity Integrity: |Model_T0_NoSlippage(spot) - Market_Mid_Value| <= $0.50
+    # 1. Defined Risk: Cumulative Call & Put qty >= 0 at EVERY expiration milestone
+    def_ok, def_diag = verify_cumulative_defined_risk(legs)
+    if def_ok:
+        dr_status = "PASS"
+        dr_val = f"{len(def_diag)}/{len(def_diag)} Exps"
+        dr_detail = "Cumulative remaining Call & Put quantities stay >= 0 across every expiration milestone."
+    else:
+        bad = [d for d in def_diag if not d["ok"]]
+        first_bad = bad[0]
+        dr_status = "FAIL"
+        dr_val = f"Naked @ {first_bad['expiration']}"
+        dr_detail = (
+            f"Uncovered back-month risk at/after {first_bad['expiration']} "
+            f"(remaining Calls={first_bad['cum_calls']}, Puts={first_bad['cum_puts']})."
+        )
+    gates.append(
+        {
+            "id": "defined_risk",
+            "label": "Defined Risk",
+            "status": dr_status,
+            "value": dr_val,
+            "detail": dr_detail,
+        }
+    )
+
+    # 2. Parity Integrity: |Model_T0_NoSlippage(spot) - Market_Mid_Value| <= $0.50
     S_spot = np.array([spot], dtype=float)
     t0_mid_pnl = float(
         price_structure_grid(
@@ -1145,54 +1816,142 @@ def run_truth_audit(
         }
     )
 
-    # 2. Defined Risk: Cumulative Call & Put qty >= 0 at EVERY expiration milestone
-    def_ok, def_diag = verify_cumulative_defined_risk(legs)
-    if def_ok:
-        dr_status = "PASS"
-        dr_val = f"{len(def_diag)}/{len(def_diag)} Exps"
-        dr_detail = "Cumulative remaining Call & Put quantities stay >= 0 across every expiration milestone."
+    # 3. Two-Sided ATM Core Buffer & Robust Intersection
+    sym_buf = symmetric_atm_buffer_pct if symmetric_atm_buffer_pct is not None else (0.5 * buffer_pct if pnl_atm > 0 else 0.0)
+    rob_buf = robust_atm_buffer_pct if robust_atm_buffer_pct is not None else sym_buf
+    low_dist_pct = ((spot - lower_trigger) / spot * 100.0) if lower_trigger else 99.0
+    high_dist_pct = ((upper_trigger - spot) / spot * 100.0) if upper_trigger else 99.0
+    min_trig_dist = min(low_dist_pct, high_dist_pct)
+
+    if pnl_atm <= 0.0 or sym_buf < min_buf_pct or (robust_policy == "iv_robust" and rob_buf <= 0.0):
+        atm_status = "FAIL"
+        atm_detail = (
+            f"Red ATM core (${pnl_atm:.0f}), narrow smaller-side buffer ({sym_buf:.2f}% < {min_buf_pct:.2f}%), "
+            f"or collapsed scenario intersection ({rob_buf:.2f}%)."
+        )
+    elif sym_buf < max(1.25, min_buf_pct * 1.6) or min_trig_dist < 0.9 or (robust_policy == "long_vol_convexity" and rob_buf <= 0.0):
+        atm_status = "WARN"
+        atm_detail = (
+            f"Tight two-sided ATM buffer (min-side {sym_buf:.2f}%, robust {rob_buf:.2f}%, "
+            f"stop dist {min_trig_dist:.1f}%)."
+        )
     else:
-        bad = [d for d in def_diag if not d["ok"]]
-        first_bad = bad[0]
-        dr_status = "FAIL"
-        dr_val = f"Naked @ {first_bad['expiration']}"
-        dr_detail = (
-            f"Uncovered back-month risk at/after {first_bad['expiration']} "
-            f"(remaining Calls={first_bad['cum_calls']}, Puts={first_bad['cum_puts']})."
+        atm_status = "PASS"
+        atm_detail = (
+            f"Positive ATM core (+${pnl_atm:.0f}), min-side buffer {sym_buf:.2f}%, "
+            f"robust scenario intersection {rob_buf:.2f}%."
         )
     gates.append(
         {
-            "id": "defined_risk",
-            "label": "Defined Risk",
-            "status": dr_status,
-            "value": dr_val,
-            "detail": dr_detail,
+            "id": "atm_core_buffer",
+            "label": "ATM Core",
+            "status": atm_status,
+            "value": f"{sym_buf:.1f}% Min",
+            "detail": atm_detail,
         }
     )
 
-    # 3. Volatility Agnosticism: iv_shock_span (+-2% parallel IV shift) as % of capital
+    # 4. Expectancy Gate (Negative net EV can NEVER receive PASS)
     cap_denom = max(capital, 50.0)
-    iv_span_pct = (iv_shock_dollars / cap_denom) * 100.0
-    if iv_span_pct <= 15.0:
-        va_status = "PASS"
-        va_detail = f"+/-2% parallel IV shift moves P&L by ${iv_shock_dollars:.0f} ({iv_span_pct:.1f}% of capital <= 15%)."
-    elif iv_span_pct <= 30.0:
-        va_status = "WARN"
-        va_detail = f"Moderate vega exposure: +/-2% IV shift moves P&L by ${iv_shock_dollars:.0f} ({iv_span_pct:.1f}% of capital)."
+    ev_val = physical_ev if physical_ev is not None else 0.0
+    rn_val = fair_ev_rn if fair_ev_rn is not None else ev_val
+    ev_roc = (ev_val / cap_denom) * 100.0
+    es_txt = f" | Tail ES5%: ${expected_shortfall_5pct:.0f}" if expected_shortfall_5pct is not None else ""
+    if physical_ev is None:
+        ev_status = "WARN"
+        ev_badge = "N/A"
+        ev_detail = "Net expectancy not supplied."
+    elif ev_val <= 0.0:
+        ev_status = "FAIL"
+        ev_badge = f"-${abs(ev_val):.0f}"
+        ev_detail = (
+            f"Negative net modelled EV (${ev_val:.2f} at RV/IV={rv_iv_ratio:.2f}; "
+            f"RN fair EV=${rn_val:.2f}{es_txt}). Negative EV cannot pass."
+        )
+    elif ev_roc < 0.5:
+        ev_status = "WARN"
+        ev_badge = f"+${ev_val:.0f}"
+        ev_detail = (
+            f"Thin positive net EV (+${ev_val:.2f}, {ev_roc:.2f}% ROC at RV/IV={rv_iv_ratio:.2f}; "
+            f"RN fair EV=${rn_val:.2f}{es_txt})."
+        )
     else:
-        va_status = "FAIL"
-        va_detail = f"Hidden vega bomb: +/-2% IV shift swings P&L by ${iv_shock_dollars:.0f} ({iv_span_pct:.1f}% of capital > 30%)."
+        ev_status = "PASS"
+        ev_badge = f"+${ev_val:.0f}"
+        ev_detail = (
+            f"Positive net modelled EV (+${ev_val:.2f}, {ev_roc:.2f}% ROC at RV/IV={rv_iv_ratio:.2f}; "
+            f"RN fair EV=${rn_val:.2f}{es_txt})."
+        )
     gates.append(
         {
-            "id": "vol_agnostic",
-            "label": "Vol Agnostic",
-            "status": va_status,
-            "value": f"{iv_span_pct:.1f}% Cap",
-            "detail": va_detail,
+            "id": "expectancy_gate",
+            "label": "Expectancy",
+            "status": ev_status,
+            "value": ev_badge,
+            "detail": ev_detail,
         }
     )
 
-    # 4. Dividend Assignment Guard
+    # 5. Volatility Robustness (Individual scenario checks, never hidden inside one up-down span)
+    if scenario_matrix:
+        vol_ids = {"iv_up_3", "iv_dn_3", "twist_front_up", "twist_front_dn", "skew_steepen", "skew_flatten"}
+        vol_scens = [s for s in scenario_matrix if s.get("id") in vol_ids]
+        by_id = {s.get("id"): s for s in vol_scens}
+        n_vol_pass = sum(1 for s in vol_scens if s.get("passes_atm"))
+        worst_vol = min((float(s.get("atm_pnl", 0.0)) for s in vol_scens), default=0.0)
+        iv_up_ok = bool(by_id.get("iv_up_3", {}).get("passes_atm", False))
+        iv_dn_ok = bool(by_id.get("iv_dn_3", {}).get("passes_atm", False))
+
+        if robust_policy == "long_vol_convexity":
+            if net_volga > 0.0 and iv_up_ok and abs(net_wvega) <= 0.35 * cap_denom:
+                vr_status = "PASS" if n_vol_pass >= 4 else "WARN"
+            elif net_volga <= 0.0 and not iv_up_ok:
+                vr_status = "FAIL"
+            else:
+                vr_status = "WARN"
+            vr_val = f"Vg {net_volga:+.1f}"
+            vr_detail = (
+                f"Long-Vol Convexity mode: Volga={net_volga:+.2f}, Vanna={net_vanna:+.2f}, "
+                f"W-Vega=${net_wvega:+.0f}, {n_vol_pass}/{len(vol_scens)} vol scenarios ATM>0 "
+                f"(worst ${worst_vol:.0f})."
+            )
+        else:
+            if not (iv_up_ok and iv_dn_ok) or n_vol_pass < 4 or worst_vol < -0.25 * cap_denom:
+                vr_status = "FAIL"
+            elif n_vol_pass < len(vol_scens):
+                vr_status = "WARN"
+            else:
+                vr_status = "PASS"
+            vr_val = f"{n_vol_pass}/{len(vol_scens)} Vol"
+            vr_detail = (
+                f"{n_vol_pass}/{len(vol_scens)} vol/skew/twist scenarios stay ATM>0 "
+                f"(IV+3%={'OK' if iv_up_ok else 'FAIL'}, IV-3%={'OK' if iv_dn_ok else 'FAIL'}, "
+                f"worst=${worst_vol:.0f}, Volga={net_volga:+.2f})."
+            )
+    else:
+        iv_span_pct = (iv_shock_dollars / cap_denom) * 100.0
+        if iv_span_pct <= 15.0:
+            vr_status = "PASS"
+            vr_detail = f"+/-2% parallel IV shift moves P&L by ${iv_shock_dollars:.0f} ({iv_span_pct:.1f}% of capital <= 15%)."
+        elif iv_span_pct <= 30.0:
+            vr_status = "WARN"
+            vr_detail = f"Moderate vega exposure: +/-2% IV shift moves P&L by ${iv_shock_dollars:.0f} ({iv_span_pct:.1f}% of capital)."
+        else:
+            vr_status = "FAIL"
+            vr_detail = f"Hidden vega bomb: +/-2% IV shift swings P&L by ${iv_shock_dollars:.0f} ({iv_span_pct:.1f}% of capital > 30%)."
+        vr_val = f"{iv_span_pct:.1f}% Cap"
+
+    gates.append(
+        {
+            "id": "vol_robustness",
+            "label": "Vol Robust",
+            "status": vr_status,
+            "value": vr_val,
+            "detail": vr_detail,
+        }
+    )
+
+    # 6. Dividend Assignment Guard
     div_traps_fail = []
     div_traps_warn = []
     for c, q in legs:
@@ -1238,7 +1997,7 @@ def run_truth_audit(
         }
     )
 
-    # 5. Liquidity & Slippage + Quote Hygiene flags
+    # 7. Liquidity & Quote Quality
     total_ba_dollars = sum(abs(q) * max(0.0, c.ask - c.bid) * 100.0 for c, q in legs if q != 0)
     entry_slip_dollars = 0.5 * 0.30 * total_ba_dollars
     low_oi_legs = [f"{c.strike:g}{c.right} (OI {c.oi})" for c, q in legs if q != 0 and c.oi < 50]
@@ -1290,40 +2049,11 @@ def run_truth_audit(
         lq_detail = f"Tight spreads (${total_ba_dollars:.0f} total width, {ba_vs_maxp:.0f}% of max profit) and OI >= 50 on all legs."
     gates.append(
         {
-            "id": "liquidity_slippage",
+            "id": "liquidity_quality",
             "label": "Liquidity",
             "status": lq_status,
             "value": lq_val,
             "detail": lq_detail,
-        }
-    )
-
-    # 6. Exit Clarity & Buffer Geometry
-    low_dist_pct = ((spot - lower_trigger) / spot * 100.0) if lower_trigger else 99.0
-    high_dist_pct = ((upper_trigger - spot) / spot * 100.0) if upper_trigger else 99.0
-    min_trig_dist = min(low_dist_pct, high_dist_pct)
-
-    if pnl_atm <= 0 or buffer_pct < 0.8:
-        ex_status = "FAIL"
-        ex_val = f"{buffer_pct:.1f}% Buf"
-        ex_detail = f"Negative ATM P&L (${pnl_atm:.0f}) or collapsed profit tent ({buffer_pct:.1f}% width)."
-    elif buffer_pct < 2.0 or min_trig_dist < 0.9:
-        ex_status = "WARN"
-        ex_val = f"{buffer_pct:.1f}% Buf"
-        ex_detail = f"Narrow profit buffer ({buffer_pct:.1f}%) or tight -5% stop trigger ({min_trig_dist:.1f}% from spot)."
-    else:
-        ex_status = "PASS"
-        ex_val = f"{buffer_pct:.1f}% Buf"
-        low_s = f"${lower_trigger:.2f}" if lower_trigger else "Protected"
-        high_s = f"${upper_trigger:.2f}" if upper_trigger else "Protected"
-        ex_detail = f"Positive ATM tent (+${pnl_atm:.0f}), {buffer_pct:.1f}% green buffer, clean triggers ({low_s} / {high_s})."
-    gates.append(
-        {
-            "id": "exit_clarity",
-            "label": "Triggers",
-            "status": ex_status,
-            "value": ex_val,
-            "detail": ex_detail,
         }
     )
 
@@ -1358,13 +2088,17 @@ def evaluate_candidate(
     hold_days: float,
     spot_vol_beta: float,
     max_capital: float = 0.0,
+    rv_iv_ratio: float = 1.0,
+    robust_policy: str = "iv_robust",
 ) -> Optional[dict]:
     """
     Evaluates a multi-leg candidate under Implied-Forward Black-76, enforcing:
       - Strict per-expiration cumulative defined risk
-      - Realistic spot-vol correlation & entry/exit bid-ask slippage
-      - Parallel +-2% IV regime shock stress test (iv_shock_span)
-      - Full 6-Gate Truth Audit attachment
+      - Exact Brent root-finding & two-sided ATM buffer geometry (no censored edge mirages)
+      - 10-scenario surface/execution stress matrix & robust ATM interval intersection
+      - Dual distribution expectancy (fair_ev_rn vs physical_ev) + 5% Expected Shortfall
+      - Analytical portfolio Volga & Vanna
+      - Full 7-Gate Truth Audit attachment
     """
     clean_legs = [(c, int(q)) for c, q in legs if int(q) != 0]
     if not clean_legs:
@@ -1380,7 +2114,7 @@ def evaluate_candidate(
     front_dte = min(c.dte for c, _ in clean_legs)
     eval_days = min(max(hold_days, 0.05), front_dte)
 
-    # Canonical +-4.0 SD decision domain (decoupled from UI zoom; identical to black76.ts)
+    # Canonical +-4.5 SD decision domain (odd N=201 for exact Simpson quadrature, decoupled from zoom)
     atm_contracts = sorted(clean_legs, key=lambda x: (abs(x[0].strike - spot), x[0].dte, x[0].symbol))
     sigma_ref = max(0.08, min(0.75, atm_contracts[0][0].iv))
     T_eval = max(eval_days, 0.25) / 365.0
@@ -1388,24 +2122,24 @@ def evaluate_candidate(
     lo_canon = max(
         0.5,
         min(
-            spot * math.exp(-4.0 * sigma_ref * math.sqrt(T_eval)),
-            spot - max(spot * 0.08, 4.0 * sd_move),
+            spot * math.exp(-4.5 * sigma_ref * math.sqrt(T_eval)),
+            spot - max(spot * 0.08, 4.5 * sd_move),
             min(c.strike for c, _ in clean_legs) - sd_move,
         ),
     )
     hi_canon = max(
-        spot * math.exp(4.0 * sigma_ref * math.sqrt(T_eval)),
-        spot + max(spot * 0.08, 4.0 * sd_move),
+        spot * math.exp(4.5 * sigma_ref * math.sqrt(T_eval)),
+        spot + max(spot * 0.08, 4.5 * sd_move),
         max(c.strike for c, _ in clean_legs) + sd_move,
     )
 
-    S_grid = np.linspace(lo_canon, hi_canon, 161)
-    z = (np.log(S_grid / spot) + 0.5 * sigma_ref * sigma_ref * T_eval) / (sigma_ref * math.sqrt(T_eval))
-    weights = norm_pdf(z) / S_grid
-    weights /= np.sum(weights)
-
-    pnl_real = price_structure_grid(
-        clean_legs, spot, S_grid, eval_days, curve=curve, spot_vol_beta=spot_vol_beta, manual_iv_shift=0.0
+    S_grid = np.linspace(lo_canon, hi_canon, 201)
+    base_scalar, base_grid = _make_structure_scalar_and_grid_eval(
+        clean_legs, spot, eval_days, curve=curve, spot_vol_beta=spot_vol_beta
+    )
+    pnl_real = base_grid(S_grid)
+    pnl_rn = price_structure_grid(
+        clean_legs, spot, S_grid, eval_days, curve=curve, spot_vol_beta=0.0, manual_iv_shift=0.0
     )
     pnl_t0 = price_structure_grid(
         clean_legs, spot, S_grid, 0.0, curve=curve, spot_vol_beta=spot_vol_beta, manual_iv_shift=0.0
@@ -1417,8 +2151,40 @@ def evaluate_candidate(
         clean_legs, spot, S_grid, eval_days, curve=curve, spot_vol_beta=spot_vol_beta, manual_iv_shift=-0.02
     )
 
-    pop = float(np.sum(weights[pnl_real > 0.0])) * 100.0
-    ev = float(np.sum(weights * pnl_real))
+    # Exact Brent ATM profit interval + all disjoint green intervals
+    atm_geom = find_atm_profit_interval(base_scalar, spot, lo_canon, hi_canon, n_side=24, grid_eval_fn=base_grid)
+    green_intervals, breakevens = extract_green_intervals_and_breakevens(
+        base_scalar, S_grid, pnl_real, spot, atm_geom
+    )
+
+    # Dual expectancy: strict risk-neutral (RV=IV, drift=r) vs declared physical vol (RV/IV ratio)
+    rn_metrics = integrate_distribution_metrics(
+        S_grid,
+        pnl_rn,
+        spot,
+        sigma_ref,
+        T_eval,
+        green_intervals,
+        drift=curve.risk_free_rate if curve else RISK_FREE_RATE,
+    )
+    sigma_phys = min(1.50, max(0.04, sigma_ref * max(0.25, rv_iv_ratio)))
+    phys_metrics = integrate_distribution_metrics(
+        S_grid,
+        pnl_real,
+        spot,
+        sigma_phys,
+        T_eval,
+        green_intervals,
+        drift=0.0,
+    )
+
+    fair_ev_rn = rn_metrics["ev"]
+    physical_ev = phys_metrics["ev"]
+    modelled_pop = phys_metrics["pop_pct"]
+    expected_shortfall_5pct = phys_metrics["expected_shortfall_5pct"]
+
+    pop = modelled_pop
+    ev = physical_ev
     roc_ev = (ev / capital) * 100.0
     max_profit = float(np.max(pnl_real))
     worst_in_grid = float(np.min(pnl_real))
@@ -1426,37 +2192,33 @@ def evaluate_candidate(
     idx_dn1 = int(np.argmin(np.abs(S_grid - (spot - sd_move))))
     idx_up1 = int(np.argmin(np.abs(S_grid - (spot + sd_move))))
     idx_atm = int(np.argmin(np.abs(S_grid - spot)))
-    pnl_atm = float(
-        price_structure_grid(
-            clean_legs, spot, np.array([spot]), eval_days, curve=curve, spot_vol_beta=spot_vol_beta
-        )[0]
-    )
+    pnl_atm = float(atm_geom["atm_pnl"])
     pnl_dn1 = float(pnl_real[idx_dn1])
     pnl_up1 = float(pnl_real[idx_up1])
 
-    # Strictly require ATM core > 0 before reporting any profit buffer (no remote green mirage)
-    lower_be, upper_be, buffer_pct = spot, spot, 0.0
-    if pnl_atm > 0.0:
-        l_idx = idx_atm
-        r_idx = idx_atm
-        if pnl_real[idx_atm] > 0.0:
-            while l_idx > 0 and pnl_real[l_idx - 1] > 0.0:
-                l_idx -= 1
-            while r_idx < len(S_grid) - 1 and pnl_real[r_idx + 1] > 0.0:
-                r_idx += 1
-            if l_idx > 0:
-                y1, y2 = float(pnl_real[l_idx - 1]), float(pnl_real[l_idx])
-                frac = abs(y1) / max(abs(y2 - y1), 1e-6)
-                lower_be = float(S_grid[l_idx - 1] + frac * (S_grid[l_idx] - S_grid[l_idx - 1]))
-            else:
-                lower_be = float(S_grid[0])
-            if r_idx < len(S_grid) - 1:
-                y1, y2 = float(pnl_real[r_idx]), float(pnl_real[r_idx + 1])
-                frac = abs(y1) / max(abs(y2 - y1), 1e-6)
-                upper_be = float(S_grid[r_idx] + frac * (S_grid[r_idx + 1] - S_grid[r_idx]))
-            else:
-                upper_be = float(S_grid[-1])
-            buffer_pct = max(0.0, ((upper_be - lower_be) / spot) * 100.0)
+    downside_buffer_pct = float(atm_geom["downside_buffer_pct"])
+    upside_buffer_pct = float(atm_geom["upside_buffer_pct"])
+    symmetric_atm_buffer_pct = float(atm_geom["symmetric_atm_buffer_pct"])
+    total_width_pct = float(atm_geom["total_width_pct"])
+    buffer_asymmetry = float(atm_geom["buffer_asymmetry"])
+    lower_be = float(atm_geom["lower_bound"]) if atm_geom["atm_profitable"] else spot
+    upper_be = float(atm_geom["upper_bound"]) if atm_geom["atm_profitable"] else spot
+    buffer_pct = total_width_pct
+
+    # 10-Scenario Factorized Matrix & Robust ATM Interval Intersection
+    sym_guess = clean_legs[0][0].symbol.split("_")[0] if "_" in clean_legs[0][0].symbol else ""
+    scen_summary = compute_scenario_matrix(
+        legs=clean_legs,
+        spot=spot,
+        curve=curve,
+        eval_days=eval_days,
+        spot_vol_beta=spot_vol_beta,
+        sd1_move=sd_move,
+        lo_init=lo_canon,
+        hi_init=hi_canon,
+        symbol=sym_guess,
+        robust_policy=robust_policy,
+    )
 
     # Stop-loss / danger trigger levels where realistic P&L breaches -5% of capital (min $35)
     stop_thresh = -max(35.0, 0.05 * capital)
@@ -1465,7 +2227,7 @@ def evaluate_candidate(
     lower_trigger = float(S_grid[left_side[-1]]) if len(left_side) > 0 else None
     upper_trigger = float(S_grid[right_side[0]]) if len(right_side) > 0 else None
 
-    # True volatility agnosticism: max core P&L span across +-2% parallel IV shock
+    # Core P&L span across +-2% parallel IV shock (retained for backward compatibility)
     core_mask = (S_grid >= spot - sd_move) & (S_grid <= spot + sd_move)
     if np.any(core_mask):
         iv_shock_span = float(np.mean(np.abs(pnl_iv_up[core_mask] - pnl_iv_dn[core_mask])))
@@ -1478,13 +2240,14 @@ def evaluate_candidate(
 
     iv_sensitivity = iv_shock_span / max(capital, 100.0)
 
-    # Net position Greeks (per position in USD / shares convention: delta*100 or per-contract?
-    # Keep standard per-lot contract delta/gamma + dollar theta/vega/wvega matching trading terminals)
+    # Net position Greeks
     net_delta = sum(c.delta * q for c, q in clean_legs) * 100.0
     net_gamma = sum(c.gamma * q for c, q in clean_legs) * 100.0
     net_theta = sum(c.theta * q for c, q in clean_legs) * 100.0
     net_vega = sum(c.vega * q for c, q in clean_legs) * 100.0
     net_wvega = sum(c.weighted_vega * q for c, q in clean_legs) * 100.0
+    net_volga = sum(c.volga * q for c, q in clean_legs) * 100.0
+    net_vanna = sum(c.vanna * q for c, q in clean_legs) * 100.0
     net_debit = cap_bd.net_debit
 
     audit = run_truth_audit(
@@ -1498,6 +2261,17 @@ def evaluate_candidate(
         buffer_pct=buffer_pct,
         lower_trigger=lower_trigger,
         upper_trigger=upper_trigger,
+        symmetric_atm_buffer_pct=symmetric_atm_buffer_pct,
+        robust_atm_buffer_pct=scen_summary["robust_atm_buffer_pct"],
+        physical_ev=physical_ev,
+        fair_ev_rn=fair_ev_rn,
+        expected_shortfall_5pct=expected_shortfall_5pct,
+        rv_iv_ratio=rv_iv_ratio,
+        scenario_matrix=scen_summary["scenarios"],
+        net_volga=net_volga,
+        net_vanna=net_vanna,
+        net_wvega=net_wvega,
+        robust_policy=robust_policy,
     )
 
     audit_bonus = (
@@ -1510,7 +2284,8 @@ def evaluate_candidate(
 
     score = (
         pop * 1.35
-        + min(buffer_pct, 16.0) * 3.8
+        + min(symmetric_atm_buffer_pct, 8.0) * 6.5
+        + min(scen_summary["robust_atm_buffer_pct"], 8.0) * 3.5
         + float(np.clip(roc_ev, -15.0, 25.0)) * 4.5
         + (12.0 if pnl_dn1 > 0 else -6.0)
         + (12.0 if pnl_up1 > 0 else -6.0)
@@ -1555,6 +2330,8 @@ def evaluate_candidate(
                 "gamma": round(c.gamma, 5),
                 "theta": round(c.theta, 4),
                 "vega": round(c.vega, 4),
+                "volga": round(c.volga, 5),
+                "vanna": round(c.vanna, 5),
                 "weighted_vega": round(c.weighted_vega, 4),
                 "oi": int(c.oi),
                 "volume": int(c.volume),
@@ -1574,7 +2351,13 @@ def evaluate_candidate(
         "stress_loss_12pct_crush": cap_bd.stress_loss_12pct_crush,
         "net_debit": round(net_debit, 2),
         "pop": round(pop, 1),
+        "modelled_pop": round(modelled_pop, 1),
         "ev": round(ev, 2),
+        "physical_ev": round(physical_ev, 2),
+        "fair_ev_rn": round(fair_ev_rn, 2),
+        "expected_shortfall_5pct": round(expected_shortfall_5pct, 2),
+        "rv_iv_ratio": round(rv_iv_ratio, 3),
+        "robust_policy": robust_policy,
         "roc_ev": round(roc_ev, 2),
         "max_profit": round(max_profit, 2),
         "worst_grid": round(worst_in_grid, 2),
@@ -1583,7 +2366,24 @@ def evaluate_candidate(
         "pnl_up1": round(pnl_up1, 2),
         "lower_be": round(lower_be, 2),
         "upper_be": round(upper_be, 2),
+        "atm_lower_be": round(atm_geom["lower_be"], 2) if atm_geom["lower_be"] is not None else None,
+        "atm_upper_be": round(atm_geom["upper_be"], 2) if atm_geom["upper_be"] is not None else None,
+        "lower_censored": bool(atm_geom["lower_censored"]),
+        "upper_censored": bool(atm_geom["upper_censored"]),
+        "downside_buffer_pct": round(downside_buffer_pct, 2),
+        "upside_buffer_pct": round(upside_buffer_pct, 2),
+        "symmetric_atm_buffer_pct": round(symmetric_atm_buffer_pct, 2),
+        "total_width_pct": round(total_width_pct, 2),
+        "buffer_asymmetry": round(buffer_asymmetry, 3),
         "buffer_pct": round(buffer_pct, 2),
+        "green_intervals": green_intervals,
+        "breakevens": breakevens,
+        "robust_atm_buffer_pct": scen_summary["robust_atm_buffer_pct"],
+        "robust_downside_buffer_pct": scen_summary["robust_downside_buffer_pct"],
+        "robust_upside_buffer_pct": scen_summary["robust_upside_buffer_pct"],
+        "robust_lower_be": scen_summary["robust_lower_be"],
+        "robust_upper_be": scen_summary["robust_upper_be"],
+        "scenarios": scen_summary["scenarios"],
         "lower_trigger": round(lower_trigger, 2) if lower_trigger else None,
         "upper_trigger": round(upper_trigger, 2) if upper_trigger else None,
         "iv_shock_span": round(iv_shock_span, 2),
@@ -1591,6 +2391,8 @@ def evaluate_candidate(
         "net_gamma": round(net_gamma, 3),
         "net_theta": round(net_theta, 2),
         "net_vega": round(net_vega, 2),
+        "net_volga": round(net_volga, 3),
+        "net_vanna": round(net_vanna, 3),
         "net_wvega": round(net_wvega, 2),
         "score": round(float(score), 2),
         "eval_days": round(eval_days, 4),

@@ -94,6 +94,8 @@ def search_custom_3leg(
     beta: float,
     max_cap: float,
     balance_wvega: bool = True,
+    rv_iv_ratio: float = 1.0,
+    robust_policy: str = "iv_robust",
 ) -> List[dict]:
     """
     Sweeps 3-Leg Term-Spreads (-Short Front / +Wing Front / +Long Back, Calls & Puts)
@@ -166,7 +168,16 @@ def search_custom_3leg(
                                 )
                                 tag = f"{prefix} ({int(round(f_dte))}d/{int(round(b_dte))}d)"
                                 res = evaluate_candidate(
-                                    tag, "custom_3leg", legs, spot, curve, hold_days, beta, max_cap
+                                    tag,
+                                    "custom_3leg",
+                                    legs,
+                                    spot,
+                                    curve,
+                                    hold_days,
+                                    beta,
+                                    max_cap,
+                                    rv_iv_ratio=rv_iv_ratio,
+                                    robust_policy=robust_policy,
                                 )
                                 # Directional / long-theta-bleed trades are not flat-T+0 structures
                                 if res and abs(res["net_delta"]) <= 15.0 and res["net_theta"] >= -10.0:
@@ -186,6 +197,8 @@ def search_triple_expiration(
     hold_days: float,
     beta: float,
     max_cap: float,
+    rv_iv_ratio: float = 1.0,
+    robust_policy: str = "iv_robust",
 ) -> List[dict]:
     """
     Genuine 3-Expiration Flat-Tent Structures (Front T1 + Mid T2 + Far T3),
@@ -252,6 +265,8 @@ def search_triple_expiration(
                             hold_days,
                             beta,
                             max_cap,
+                            rv_iv_ratio=rv_iv_ratio,
+                            robust_policy=robust_policy,
                         )
                         if res:
                             results.append(res)
@@ -288,6 +303,8 @@ def search_triple_expiration(
                         hold_days,
                         beta,
                         max_cap,
+                        rv_iv_ratio=rv_iv_ratio,
+                        robust_policy=robust_policy,
                     )
                     if res:
                         results.append(res)
@@ -308,6 +325,8 @@ def search_triple_expiration(
                         hold_days,
                         beta,
                         max_cap,
+                        rv_iv_ratio=rv_iv_ratio,
+                        robust_policy=robust_policy,
                     )
                     if res:
                         results.append(res)
@@ -334,6 +353,8 @@ def search_triple_expiration(
                         hold_days,
                         beta,
                         max_cap,
+                        rv_iv_ratio=rv_iv_ratio,
+                        robust_policy=robust_policy,
                     )
                     if res:
                         results.append(res)
@@ -378,6 +399,8 @@ def search_flyagonal_flydagonal(
     hold_days: float,
     beta: float,
     max_cap: float,
+    rv_iv_ratio: float = 1.0,
+    robust_policy: str = "iv_robust",
 ) -> List[dict]:
     """
     Builds:
@@ -433,6 +456,8 @@ def search_flyagonal_flydagonal(
                         hold_days,
                         beta,
                         max_cap,
+                        rv_iv_ratio=rv_iv_ratio,
+                        robust_policy=robust_policy,
                     )
                     if res:
                         results.append(res)
@@ -477,7 +502,16 @@ def search_flyagonal_flydagonal(
                         )
                         lbl = _classify_fly_structure(legs_8, d1, d2)
                         res = evaluate_candidate(
-                            lbl, "flyagonal", legs_8, spot, curve, hold_days, beta, max_cap
+                            lbl,
+                            "flyagonal",
+                            legs_8,
+                            spot,
+                            curve,
+                            hold_days,
+                            beta,
+                            max_cap,
+                            rv_iv_ratio=rv_iv_ratio,
+                            robust_policy=robust_policy,
                         )
                         if res:
                             results.append(res)
@@ -491,7 +525,16 @@ def search_flyagonal_flydagonal(
                 legs_dd = merge_legs([(c_dd_s, -1), (p_dd_s, -1), (c_dd_l, 1), (p_dd_l, 1)])
                 lbl = _classify_fly_structure(legs_dd, d1, d2)
                 res = evaluate_candidate(
-                    lbl, "flyagonal", legs_dd, spot, curve, hold_days, beta, max_cap
+                    lbl,
+                    "flyagonal",
+                    legs_dd,
+                    spot,
+                    curve,
+                    hold_days,
+                    beta,
+                    max_cap,
+                    rv_iv_ratio=rv_iv_ratio,
+                    robust_policy=robust_policy,
                 )
                 if res:
                     results.append(res)
@@ -510,6 +553,8 @@ def search_milp_structures(
     hold_days: float,
     beta: float,
     max_cap: float,
+    rv_iv_ratio: float = 1.0,
+    robust_policy: str = "iv_robust",
 ) -> List[dict]:
     """
     Free-Form Mixed-Integer Linear Programming (MILP) Discovery Engine.
@@ -897,6 +942,8 @@ def search_milp_structures(
                             hold_days,
                             beta,
                             max_cap,
+                            rv_iv_ratio=rv_iv_ratio,
+                            robust_policy=robust_policy,
                         )
                         if ev_cand:
                             discovered.append(ev_cand)
