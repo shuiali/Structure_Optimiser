@@ -6,9 +6,56 @@ import {
   DataSourceTag,
   ForwardCurveData,
   RobustPolicy,
+  ScenarioResult,
   TruthAuditResult,
   defaultSpotVolBeta,
 } from '../math/black76';
+
+export type RankMode =
+  | 'balanced'
+  | 'robust_buffer'
+  | 'expectancy'
+  | 'iv_robust'
+  | 'long_vol_convexity';
+
+export interface MilpSolverRunStatus {
+  window: string;
+  profile: string;
+  status: string;
+  status_code: number;
+  mip_gap: number | null;
+  hit_time_limit: boolean;
+  solve_ms: number;
+  found_feasible: boolean;
+}
+
+export interface SearchCoverageStats {
+  expirations_loaded: number;
+  candidates_generated: number;
+  candidates_evaluated: number;
+  pruned_counts: Record<string, number>;
+  rejected_by_reason: Record<string, number>;
+  milp_status: MilpSolverRunStatus[];
+  milp_summary: {
+    runs: number;
+    optimal: number;
+    time_limit: number;
+    infeasible: number;
+    max_mip_gap: number | null;
+    hit_time_limit: boolean;
+  };
+  perturbation_stats: {
+    seeds: number;
+    evaluated: number;
+    accepted: number;
+  };
+  eligibility_counts: {
+    qualified: number;
+    warn: number;
+    rejected: number;
+    pareto: number;
+  };
+}
 
 export interface DiscoveredCandidate {
   id: string;
@@ -80,6 +127,13 @@ export interface DiscoveredCandidate {
   net_wvega: number;
   score: number;
   eval_days: number;
+  eligibility?: 'QUALIFIED' | 'WARN' | 'REJECTED';
+  rejection_reasons?: string[];
+  pareto_optimal?: boolean;
+  iv_deterioration?: number;
+  convexity_score?: number;
+  scenarios?: ScenarioResult[];
+  scenarios_passing_atm?: number;
   audit: TruthAuditResult;
 }
 
@@ -198,7 +252,8 @@ export interface AppState {
   maxDte: number;
   holdDays: number;
   maxCapital: number;
-  mode: 'all' | 'custom_3leg' | 'triple_exp' | 'flyagonal' | 'milp';
+  mode: 'all' | 'custom_3leg' | 'triple_exp' | 'flyagonal' | 'zero_vega_convexity' | 'milp';
+  rankMode: RankMode;
 
   // Loaded market surface
   isScanning: boolean;
@@ -215,6 +270,7 @@ export interface AppState {
   forwardCurve: ForwardCurveData | null;
   chain: ChainContract[];
   candidates: DiscoveredCandidate[];
+  searchCoverage: SearchCoverageStats | null;
   selectedCandidateId: string | null;
 
   // Active Payoff Lab Structure & 60 FPS Interactive Controls
@@ -286,6 +342,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   holdDays: 3,
   maxCapital: 0,
   mode: 'all',
+  rankMode: 'balanced',
 
   isScanning: false,
   scanError: null,
@@ -301,6 +358,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   forwardCurve: null,
   chain: [],
   candidates: [],
+  searchCoverage: null,
   selectedCandidateId: null,
 
   activeName: 'No Structure Loaded',
@@ -370,6 +428,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           max_capital: s.maxCapital,
           spot_vol_beta: s.betaUserOverridden ? s.spotVolBeta : null,
           mode: s.mode,
+          rank_mode: s.rankMode,
           balance_wvega: true,
           allow_fallback: !s.liveOnly,
           live_only: s.liveOnly,
@@ -399,6 +458,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         forwardCurve: data.forward_curve || null,
         chain: data.chain || [],
         candidates: data.candidates || [],
+        searchCoverage: data.search_coverage || null,
         zoomMinPrice: null,
         zoomMaxPrice: null,
       });

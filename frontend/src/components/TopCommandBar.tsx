@@ -298,10 +298,11 @@ export const TopCommandBar: React.FC = () => {
             onChange={(e) => setField('mode', e.target.value as typeof mode)}
             className="h-7 bg-[#090d14] border border-[#1e293b] rounded px-1.5 text-[11px] text-[#f8fafc] focus:outline-none focus:border-cyan-400"
           >
-            <option value="all">All 4 Engines</option>
+            <option value="all">All 5 Engines</option>
             <option value="custom_3leg">3-Leg Term-Spread</option>
             <option value="triple_exp">3-Exp Flat-Tent</option>
             <option value="flyagonal">Flyagonal / Diag</option>
+            <option value="zero_vega_convexity">Zero-Vega / Vomma</option>
             <option value="milp">MILP Free-Form</option>
           </select>
 

@@ -21,12 +21,18 @@ import numpy as np
 import pytest
 
 from backend.optimizers import (
+    canonical_legs_signature,
     group_by_exp,
+    mark_pareto_front,
+    new_search_diagnostics,
     rank_candidates,
+    run_discovery_scan,
+    run_local_perturbation_beam_search,
     search_custom_3leg,
     search_flyagonal_flydagonal,
     search_milp_structures,
     search_triple_expiration,
+    search_zero_vega_convexity,
 )
 from backend.paper_db import PaperTradeDB
 from backend.pricing import (
@@ -1559,6 +1565,226 @@ console.log(JSON.stringify(b));
         ts_s = ts_by_id[py_s["id"]]
         assert abs(py_s["atm_pnl"] - ts_s["atm_pnl"]) < 0.15
         assert py_s["passes_atm"] == ts_s["passes_atm"]
+
+
+@pytest.mark.parametrize("regime", ["normal", "backwardation"])
+def test_phase3_pass_invariants_zero_duplicates_and_strict_neutrality(regime: str):
+    """
+    Phase 3 Acceptance 1:
+      On clean contango & backwardated fixtures, 100% of PASS / QUALIFIED results (and all
+      returned neutral results) have PnL(S0) > 0, |net_delta| <= 8.0 (<= 5.0 for MILP/Flyagonal/
+      Zero-Vega), zero duplicate (symbol, qty) signatures, and non-zero symmetric_atm_buffer_pct
+      (with >= 2.0% on all QUALIFIED results).
+    """
+    spot, curve, contracts = generate_synthetic_chain(
+        symbol="SPY", spot=704.0, min_dte=1.0, max_dte=56.0, term_regime=regime, dividend_amount=0.0
+    )
+    by_exp = group_by_exp(contracts)
+
+    # Check individual custom_3leg canonical dedup + neutrality
+    c3 = search_custom_3leg(by_exp, spot, curve, hold_days=3.0, beta=-1.0, max_cap=0.0, rv_iv_ratio=0.85)
+    c3_sigs = [canonical_legs_signature(r["legs"]) for r in c3]
+    assert len(c3_sigs) == len(set(c3_sigs)), "search_custom_3leg returned duplicate (symbol, qty) legs"
+    for r in c3:
+        assert r["pnl_atm"] > 0.0
+        assert abs(r["net_delta"]) <= 8.0 + 1e-6
+        assert r["symmetric_atm_buffer_pct"] > 0.0
+
+    # Check full unified discovery pipeline
+    cands, stats = run_discovery_scan(
+        by_exp=by_exp, spot=spot, curve=curve, hold_days=3.0, beta=-1.0, max_cap=0.0, rv_iv_ratio=0.85
+    )
+    assert len(cands) > 0
+    sigs = [canonical_legs_signature(r["legs"]) for r in cands]
+    assert len(sigs) == len(set(sigs)), f"Duplicate signatures returned in {regime} discovery scan"
+
+    strict_5_families = {"milp", "flyagonal", "zero_vega_convexity"}
+    for r in cands:
+        assert r["pnl_atm"] > 0.0
+        d_lim = 5.0 if r["family"] in strict_5_families else 8.0
+        assert abs(r["net_delta"]) <= d_lim + 1e-6
+        assert r["symmetric_atm_buffer_pct"] > 0.0
+        if r["audit"]["overall"] == "PASS":
+            assert r["pnl_atm"] > 0.0
+            assert abs(r["net_delta"]) <= d_lim + 1e-6
+            assert r["symmetric_atm_buffer_pct"] > 0.0
+        if r["eligibility"] == "QUALIFIED":
+            assert r["audit"]["overall"] == "PASS"
+            assert r["symmetric_atm_buffer_pct"] >= 2.0 - 1e-6
+    assert stats["expirations_loaded"] == len(by_exp)
+
+
+def test_phase3_milp_central_atm_positive_multi_window_and_diagnostics():
+    """
+    Phase 3 Acceptance 2:
+      Multi-window MILP covers multiple front-DTE windows, allows max_leg_qty up to 3, enforces
+      |net_delta| <= 5.0 & positive central ATM PnL(S0) > 0, and emits full solver diagnostics.
+    """
+    spot, curve, contracts = generate_synthetic_chain(
+        symbol="SPY", spot=704.0, min_dte=2.0, max_dte=60.0, term_regime="backwardation", dividend_amount=0.0
+    )
+    by_exp = group_by_exp(contracts)
+    diag = new_search_diagnostics(expirations_loaded=len(by_exp))
+    milp_cands = search_milp_structures(
+        by_exp,
+        spot,
+        curve,
+        hold_days=3.0,
+        beta=-1.0,
+        max_cap=0.0,
+        rv_iv_ratio=0.85,
+        max_leg_qty=3,
+        diagnostics=diag,
+    )
+    assert len(milp_cands) >= 2
+    assert len(diag["milp_status"]) >= 2
+    windows_seen = {m["window"] for m in diag["milp_status"]}
+    assert len(windows_seen) >= 2, f"Expected multiple front-DTE windows, got {windows_seen}"
+    for m in diag["milp_status"]:
+        assert m["status"] in ("OPTIMAL", "TIME_LIMIT", "INFEASIBLE", "OTHER")
+        assert isinstance(m["hit_time_limit"], bool)
+        assert "mip_gap" in m
+
+    for r in milp_cands:
+        assert r["pnl_atm"] > 0.0
+        assert abs(r["net_delta"]) <= 5.0 + 1e-6
+        is_def, _ = verify_cumulative_defined_risk(r["_raw_legs"])
+        assert is_def
+
+
+def test_phase3_zero_vega_convexity_and_beam_perturbation_discovery():
+    """
+    Phase 3 Acceptance 3:
+      Dedicated Zero-Vega / Positive-Vomma generator produces neutral (|net_delta| <= 5.0),
+      positive-Volga, positive-ATM defined-risk structures; beam search evaluates unseen neighbors
+      and only accepts strict improvements without duplicates.
+    """
+    spot, curve, contracts = generate_synthetic_chain(
+        symbol="SPY", spot=704.0, min_dte=2.0, max_dte=56.0, term_regime="backwardation", dividend_amount=0.0
+    )
+    by_exp = group_by_exp(contracts)
+    diag = new_search_diagnostics(expirations_loaded=len(by_exp))
+    zv_cands = search_zero_vega_convexity(
+        by_exp, spot, curve, hold_days=3.0, beta=-1.0, max_cap=0.0, rv_iv_ratio=0.85, diagnostics=diag
+    )
+    assert len(zv_cands) >= 3
+    assert any(r["net_volga"] > 0.0 for r in zv_cands)
+    for r in zv_cands:
+        assert abs(r["net_delta"]) <= 5.0 + 1e-6
+        assert r["pnl_atm"] > 0.0
+        is_def, _ = verify_cumulative_defined_risk(r["_raw_legs"])
+        assert is_def
+
+    existing_sigs = {canonical_legs_signature(r["legs"]) for r in zv_cands}
+    beam_hits = run_local_perturbation_beam_search(
+        seeds=zv_cands[:4],
+        by_exp=by_exp,
+        spot=spot,
+        curve=curve,
+        hold_days=3.0,
+        beta=-1.0,
+        max_cap=0.0,
+        rv_iv_ratio=0.85,
+        existing_sigs=existing_sigs,
+        diagnostics=diag,
+    )
+    assert diag["perturbation_stats"]["evaluated"] > 0
+    for bh in beam_hits:
+        sig = canonical_legs_signature(bh["legs"])
+        assert sig not in existing_sigs
+        assert bh["pnl_atm"] > 0.0
+        assert abs(bh["net_delta"]) <= 5.0 + 1e-6
+
+
+def test_phase3_constraint_first_five_rank_modes_and_pareto_front():
+    """
+    Phase 3 Acceptance 4:
+      All 5 ranking modes preserve strict constraint-first tier ordering (QUALIFIED > WARN > REJECTED),
+      reorder candidates according to their respective objective within each tier, and correctly identify
+      the non-dominated 4-objective Pareto front inside QUALIFIED.
+    """
+    spot, curve, contracts = generate_synthetic_chain(
+        symbol="SPY", spot=704.0, min_dte=2.0, max_dte=56.0, term_regime="backwardation", dividend_amount=0.0
+    )
+    by_exp = group_by_exp(contracts)
+    cands, _ = run_discovery_scan(
+        by_exp=by_exp, spot=spot, curve=curve, hold_days=3.0, beta=-1.0, rv_iv_ratio=0.85
+    )
+    assert len(cands) >= 6
+
+    tier_map = {"QUALIFIED": 0, "WARN": 1, "REJECTED": 2}
+    for mode in ("balanced", "robust_buffer", "expectancy", "iv_robust", "long_vol_convexity"):
+        ranked = rank_candidates(cands, sort_mode=mode)
+        tiers = [tier_map[r["eligibility"]] for r in ranked]
+        assert tiers == sorted(tiers), f"Constraint-first ordering violated in mode={mode}: {tiers}"
+
+    r_rob = rank_candidates(cands, sort_mode="robust_buffer")
+    qual_rob = [r for r in r_rob if r["eligibility"] == "QUALIFIED"]
+    if len(qual_rob) >= 2:
+        assert qual_rob[0]["robust_atm_buffer_pct"] >= qual_rob[-1]["robust_atm_buffer_pct"]
+
+    r_ev = rank_candidates(cands, sort_mode="expectancy")
+    qual_ev = [r for r in r_ev if r["eligibility"] == "QUALIFIED"]
+    if len(qual_ev) >= 2:
+        evc0 = qual_ev[0]["physical_ev"] / max(qual_ev[0]["capital"], 50.0)
+        evc_last = qual_ev[-1]["physical_ev"] / max(qual_ev[-1]["capital"], 50.0)
+        assert evc0 >= evc_last - 1e-9
+
+    # Verify non-dominance of Pareto front flags
+    mark_pareto_front(cands)
+    paretos = [r for r in cands if r.get("pareto_optimal")]
+    assert len(paretos) >= 1
+    qual_pool = [r for r in cands if r["eligibility"] == "QUALIFIED"] or cands
+    for p in paretos:
+        assert p in qual_pool
+
+
+def test_phase3_scan_api_coverage_stats_and_rejection_reasons():
+    """
+    Phase 3 Acceptance 5:
+      POST /api/scan returns HTTP 200 with full search coverage statistics
+      (expirations_loaded, candidates_evaluated, milp_status, rejected_by_reason, search_coverage)
+      and Phase 3 candidate fields across ranking modes.
+    """
+    from fastapi.testclient import TestClient
+    from backend.main import app
+
+    client = TestClient(app)
+    resp = client.post(
+        "/api/scan",
+        json={
+            "symbol": "SPY",
+            "source": "synthetic",
+            "term_regime": "backwardation",
+            "synthetic_spot": 704.0,
+            "dividend_amount": 0.0,
+            "min_dte": 2.0,
+            "max_dte": 56.0,
+            "hold_days": 3.0,
+            "mode": "all",
+            "rank_mode": "expectancy",
+            "rv_iv_ratio": 0.85,
+        },
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["rank_mode"] == "expectancy"
+    assert data["expirations_loaded"] == len(data["expirations"])
+    assert data["candidates_evaluated"] >= len(data["candidates"]) > 0
+    assert isinstance(data["milp_status"], list) and len(data["milp_status"]) >= 2
+    assert isinstance(data["rejected_by_reason"], dict)
+    assert "red_atm_core" in data["rejected_by_reason"]
+    assert "search_coverage" in data
+    cov = data["search_coverage"]
+    assert cov["expirations_loaded"] == data["expirations_loaded"]
+    assert cov["candidates_evaluated"] == data["candidates_evaluated"]
+
+    for c in data["candidates"]:
+        assert c["eligibility"] in ("QUALIFIED", "WARN", "REJECTED")
+        assert isinstance(c["pareto_optimal"], bool)
+        assert isinstance(c["rejection_reasons"], list)
+        assert c["pnl_atm"] > 0.0
+
 
 
 

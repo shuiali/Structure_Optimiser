@@ -15,14 +15,7 @@ from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .optimizers import (
-    group_by_exp,
-    rank_candidates,
-    search_custom_3leg,
-    search_flyagonal_flydagonal,
-    search_milp_structures,
-    search_triple_expiration,
-)
+from .optimizers import group_by_exp, run_discovery_scan
 from .paper_db import PaperTradeDB
 from .pricing import (
     ForwardCurve,
@@ -108,7 +101,11 @@ class ScanRequest(BaseModel):
     max_capital: float = 0.0
     hold_days: float = 3.0
     spot_vol_beta: Optional[float] = None  # None = asset-class default (-1.0 index / -0.35 stock)
-    mode: str = "all"  # "all" | "custom_3leg" | "triple_exp" | "flyagonal" | "milp"
+    mode: str = "all"  # "all" | "custom_3leg" | "triple_exp" | "flyagonal" | "zero_vega_convexity" | "milp"
+    rank_mode: str = "balanced"  # "balanced" | "robust_buffer" | "expectancy" | "iv_robust" | "long_vol_convexity"
+    max_leg_qty: int = 3
+    min_sym_buffer_pct: float = 2.0
+    enable_beam_search: bool = True
     balance_wvega: bool = True
     allow_fallback: bool = True
     live_only: bool = False
@@ -220,69 +217,25 @@ async def api_scan(req: ScanRequest) -> dict:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     by_exp = group_by_exp(contracts)
-    all_results: List[dict] = []
     beta = req.spot_vol_beta if req.spot_vol_beta is not None else default_spot_vol_beta(sym)
 
-    if req.mode in ("all", "custom_3leg"):
-        all_results.extend(
-            search_custom_3leg(
-                by_exp,
-                spot,
-                curve,
-                req.hold_days,
-                beta,
-                req.max_capital,
-                balance_wvega=req.balance_wvega,
-                rv_iv_ratio=req.rv_iv_ratio,
-                robust_policy=req.robust_policy,
-            )
-        )
-    if req.mode in ("all", "triple_exp"):
-        all_results.extend(
-            search_triple_expiration(
-                by_exp,
-                spot,
-                curve,
-                req.hold_days,
-                beta,
-                req.max_capital,
-                rv_iv_ratio=req.rv_iv_ratio,
-                robust_policy=req.robust_policy,
-            )
-        )
-    if req.mode in ("all", "flyagonal"):
-        all_results.extend(
-            search_flyagonal_flydagonal(
-                by_exp,
-                spot,
-                curve,
-                req.hold_days,
-                beta,
-                req.max_capital,
-                rv_iv_ratio=req.rv_iv_ratio,
-                robust_policy=req.robust_policy,
-            )
-        )
-    if req.mode in ("all", "milp"):
-        all_results.extend(
-            search_milp_structures(
-                by_exp,
-                spot,
-                curve,
-                req.hold_days,
-                beta,
-                req.max_capital,
-                rv_iv_ratio=req.rv_iv_ratio,
-                robust_policy=req.robust_policy,
-            )
-        )
-
-    dedup: Dict[str, dict] = {}
-    for r in all_results:
-        if r["id"] not in dedup or r["score"] > dedup[r["id"]]["score"]:
-            dedup[r["id"]] = r
-
-    ranked = rank_candidates(list(dedup.values()))[:32]
+    ranked, coverage_stats = run_discovery_scan(
+        by_exp=by_exp,
+        spot=spot,
+        curve=curve,
+        hold_days=req.hold_days,
+        beta=beta,
+        max_cap=req.max_capital,
+        mode=req.mode,
+        balance_wvega=req.balance_wvega,
+        rv_iv_ratio=req.rv_iv_ratio,
+        robust_policy=req.robust_policy,
+        rank_mode=req.rank_mode,
+        max_leg_qty=req.max_leg_qty,
+        min_sym_buffer_pct=req.min_sym_buffer_pct,
+        enable_beam_search=req.enable_beam_search,
+        max_results=36,
+    )
 
     STATE["symbol"] = sym
     STATE["spot"] = spot
@@ -318,8 +271,14 @@ async def api_scan(req: ScanRequest) -> dict:
         "spot_vol_beta_default": default_spot_vol_beta(sym),
         "rv_iv_ratio": req.rv_iv_ratio,
         "robust_policy": req.robust_policy,
+        "rank_mode": req.rank_mode,
         "time_anchor": market_anchor().isoformat(),
         "contracts_loaded": len(contracts),
+        "expirations_loaded": coverage_stats["expirations_loaded"],
+        "candidates_evaluated": coverage_stats["candidates_evaluated"],
+        "milp_status": coverage_stats["milp_status"],
+        "rejected_by_reason": coverage_stats["rejected_by_reason"],
+        "search_coverage": coverage_stats,
         "expirations": term_summary,
         "forward_curve": curve.to_dict(),
         "chain": [c.to_dict() for c in contracts],
