@@ -1,0 +1,28 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# macOS
+.DS_Store
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+
+# Local databases
+*.sqlite3
+*.db
+
+# Frontend / Node
+node_modules/
+frontend/dist/
+*.tsbuildinfo
+.vite/

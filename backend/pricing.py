@@ -1,0 +1,1292 @@
+"""
+Implied-Forward Black-76 Pricing Engine, Spot-Vol Surface, Defined-Risk Capital
+& Automated 6-Gate Truth Audit Engine.
+
+Eliminates:
+  - Raw-spot / zero-dividend multi-expiration pricing mirages
+  - Naked reverse calendars & uncovered back-month shorts
+  - Uncontrolled back-month weighted-vega bombs
+  - Ex-dividend early-assignment traps on short ITM/near-ATM calls
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field, asdict
+from datetime import date, datetime, time as dtime, timedelta, timezone
+from typing import Dict, List, Optional, Sequence, Tuple
+from zoneinfo import ZoneInfo
+
+import numpy as np
+from scipy.special import erf
+
+RISK_FREE_RATE = 0.043
+ET = ZoneInfo("America/New_York")
+
+INDEX_SYMBOLS = {"SPY", "SPX", "SPXW", "XSP", "QQQ", "NDX", "IWM", "RUT", "DIA", "DJX"}
+
+
+def default_spot_vol_beta(symbol: str) -> float:
+    """Asset-class spot-vol beta: strong for broad indices, weak for single stocks."""
+    return -1.0 if (symbol or "").strip().upper() in INDEX_SYMBOLS else -0.35
+
+
+# =============================================================================
+# 0. TRADING-TIME ANCHOR (kills weekend / closed-market DTE mirages)
+# =============================================================================
+
+def market_anchor(now: Optional[datetime] = None) -> datetime:
+    """
+    Returns the pricing 'now' in ET:
+      - During a weekday regular session (09:30-16:00 ET): the actual time
+      - After a weekday close: that day's 16:00 ET close
+      - Weekends / before the open: the most recent weekday 16:00 ET close
+    So Saturday/Sunday solves use exactly Friday-close time-to-expiry for Friday-close quotes.
+    """
+    if now is None:
+        now = datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=ET)
+    now_et = now.astimezone(ET)
+    d = now_et.date()
+    open_t = datetime.combine(d, dtime(9, 30), ET)
+    close_t = datetime.combine(d, dtime(16, 0), ET)
+    if d.weekday() < 5 and open_t <= now_et <= close_t:
+        return now_et
+    if d.weekday() < 5 and now_et > close_t:
+        return close_t
+    prev = d - timedelta(days=1)
+    while prev.weekday() >= 5:
+        prev -= timedelta(days=1)
+    return datetime.combine(prev, dtime(16, 0), ET)
+
+
+def compute_dte(expiration, now: Optional[datetime] = None) -> float:
+    """Calendar days from the market anchor to the expiration's 16:00 ET close."""
+    exp_d = date.fromisoformat(expiration) if isinstance(expiration, str) else expiration
+    exp_close = datetime.combine(exp_d, dtime(16, 0), ET)
+    return max((exp_close - market_anchor(now)).total_seconds() / 86400.0, 0.0)
+
+
+def forward_variance_conserved_iv(
+    iv_j: float,
+    leg_dte: float,
+    front_dte: float,
+    front_atm_iv: float,
+    days_forward: float,
+) -> float:
+    """
+    Strips expired front-month variance out of a surviving back leg when the front
+    expiration is elevated (front_atm_iv > iv_j):
+      var_rem = max(iv_j^2 T_j - iv_front^2 min(dt, T1), (0.85 iv_j)^2 T_rem)
+      iv_proj = sqrt(var_rem / T_rem)
+    Continuous at dt = 0 and at front_atm_iv == iv_j (returns iv_j unchanged).
+    """
+    if days_forward <= 1e-9 or leg_dte <= front_dte + 1e-6 or front_atm_iv <= iv_j:
+        return iv_j
+    rem = leg_dte - days_forward
+    if rem <= 1e-6:
+        return iv_j
+    T_j = leg_dte / 365.0
+    T_rem = rem / 365.0
+    consumed = front_atm_iv * front_atm_iv * min(days_forward, front_dte) / 365.0
+    var_rem = max(iv_j * iv_j * T_j - consumed, (0.85 * iv_j) ** 2 * T_rem)
+    return math.sqrt(var_rem / T_rem)
+
+
+def front_reference(
+    legs: Sequence[Tuple["OptionContract", int]],
+    curve: Optional["ForwardCurve"],
+    per_leg_iv_offsets: Optional[Dict[str, float]] = None,
+) -> Tuple[float, float]:
+    """Returns (front_dte, front_atm_iv) for a structure."""
+    active = [(c, q) for c, q in legs if q != 0]
+    if not active:
+        return 1.0, 0.2
+    front_dte = min(c.dte for c, _ in active)
+    front_legs = [c for c, _ in active if abs(c.dte - front_dte) < 1e-6]
+    front_exp = front_legs[0].expiration
+    if curve is not None and front_exp in curve.by_exp:
+        return front_dte, curve.by_exp[front_exp].atm_iv
+    offs = per_leg_iv_offsets or {}
+    return front_dte, float(np.mean([c.iv + offs.get(c.symbol, 0.0) for c in front_legs]))
+
+
+# =============================================================================
+# 1. DATA STRUCTURES
+# =============================================================================
+
+@dataclass
+class ExpirationForwardInfo:
+    expiration: str
+    dte: float
+    T: float
+    forward: float
+    carry_rate: float  # effective residual continuous carry rate after discrete divs
+    implied_div_date: Optional[str] = None
+    implied_div_dte: Optional[float] = None
+    implied_div_amount: float = 0.0  # incremental discrete dividend jumping before this exp
+    cumulative_div_amount: float = 0.0  # sum of discrete dividends up to this exp
+    atm_iv: float = 0.18
+
+
+@dataclass
+class DiscreteDividendEvent:
+    div_date: str
+    dte: float
+    T: float
+    amount: float
+
+
+@dataclass
+class ForwardCurve:
+    spot: float
+    risk_free_rate: float
+    by_exp: Dict[str, ExpirationForwardInfo] = field(default_factory=dict)
+    dividends: List[DiscreteDividendEvent] = field(default_factory=list)
+
+    def project_forward(self, expiration: str, S: np.ndarray | float, days_forward: float) -> np.ndarray | float:
+        """
+        Projects expiration's forward price F_e(S, dt) consistently with spot S
+        and any discrete ex-dividend date crossed between t=0 and t=days_forward.
+
+        Boundary identities guaranteed:
+          1. At days_forward == 0 and S == self.spot: F_e(spot, 0) == info.forward (exact T+0 parity).
+          2. At days_forward == info.dte:             F_e(S, dte)  == S (exact expiry convergence).
+        """
+        info = self.by_exp.get(expiration)
+        if info is None:
+            rem_T = max(0.0, -days_forward / 365.0)
+            return S * math.exp(self.risk_free_rate * rem_T)
+
+        rem_dte = max(info.dte - days_forward, 0.0)
+        rem_T = rem_dte / 365.0
+        if rem_T <= 1e-9:
+            return np.maximum(S, 1e-4) if isinstance(S, np.ndarray) else max(float(S), 1e-4)
+
+        dt_T = max(days_forward, 0.0) / 365.0
+        # Remaining uncrossed discrete dividends strictly in (days_forward, info.dte]
+        pv_rem_div = 0.0
+        for div in self.dividends:
+            if days_forward < div.dte <= info.dte + 1e-6:
+                pv_rem_div += div.amount * math.exp(-self.risk_free_rate * max(div.T - dt_T, 0.0))
+
+        carry_mult = math.exp(info.carry_rate * rem_T)
+        if isinstance(S, np.ndarray):
+            return np.maximum(1e-4, (S - pv_rem_div) * carry_mult)
+        return max(1e-4, (float(S) - pv_rem_div) * carry_mult)
+
+    def dF_dS(self, expiration: str, days_forward: float) -> float:
+        info = self.by_exp.get(expiration)
+        if info is None:
+            return 1.0
+        rem_T = max(info.dte - days_forward, 0.0) / 365.0
+        return math.exp(info.carry_rate * rem_T) if rem_T > 1e-9 else 1.0
+
+    def to_dict(self) -> dict:
+        return {
+            "spot": round(self.spot, 4),
+            "risk_free_rate": self.risk_free_rate,
+            "dividends": [
+                {
+                    "div_date": d.div_date,
+                    "dte": round(d.dte, 4),
+                    "T": round(d.T, 6),
+                    "amount": round(d.amount, 4),
+                }
+                for d in self.dividends
+            ],
+            "expirations": {
+                k: {
+                    "expiration": v.expiration,
+                    "dte": round(v.dte, 4),
+                    "T": round(v.T, 6),
+                    "forward": round(v.forward, 4),
+                    "carry_rate": round(v.carry_rate, 6),
+                    "implied_div_date": v.implied_div_date,
+                    "implied_div_dte": round(v.implied_div_dte, 4) if v.implied_div_dte is not None else None,
+                    "implied_div_amount": round(v.implied_div_amount, 4),
+                    "cumulative_div_amount": round(v.cumulative_div_amount, 4),
+                    "atm_iv": round(v.atm_iv, 4),
+                }
+                for k, v in self.by_exp.items()
+            },
+        }
+
+
+@dataclass
+class OptionContract:
+    symbol: str
+    expiration: str
+    dte: float
+    strike: float
+    right: str  # "C" or "P"
+    bid: float
+    ask: float
+    mid: float
+    iv: float  # Calibrated Black-76 IV (decimal, e.g. 0.185)
+    delta: float
+    gamma: float
+    theta: float
+    vega: float
+    oi: int = 500
+    volume: int = 100
+    forward: float = 0.0
+
+    @property
+    def weighted_vega(self) -> float:
+        return self.vega * math.sqrt(30.0 / max(self.dte, 1.0))
+
+    def to_dict(self) -> dict:
+        return {
+            "symbol": self.symbol,
+            "expiration": self.expiration,
+            "dte": round(self.dte, 4),
+            "strike": round(self.strike, 2),
+            "right": self.right,
+            "bid": round(self.bid, 2),
+            "ask": round(self.ask, 2),
+            "mid": round(self.mid, 4),
+            "iv": round(self.iv, 5),
+            "delta": round(self.delta, 4),
+            "gamma": round(self.gamma, 5),
+            "theta": round(self.theta, 4),
+            "vega": round(self.vega, 4),
+            "weighted_vega": round(self.weighted_vega, 4),
+            "oi": int(self.oi),
+            "volume": int(self.volume),
+            "forward": round(self.forward, 4),
+        }
+
+
+# =============================================================================
+# 2. IMPLIED-FORWARD BLACK-76 CORE MATH & EXACT IV SOLVER
+# =============================================================================
+
+SQRT_2 = math.sqrt(2.0)
+SQRT_2PI = math.sqrt(2.0 * math.pi)
+
+
+def norm_cdf(x: np.ndarray) -> np.ndarray:
+    return 0.5 * (1.0 + erf(x / SQRT_2))
+
+
+def norm_pdf(x: np.ndarray) -> np.ndarray:
+    return np.exp(-0.5 * x * x) / SQRT_2PI
+
+
+def norm_cdf_scalar(x: float) -> float:
+    return 0.5 * (1.0 + math.erf(x / SQRT_2))
+
+
+def norm_pdf_scalar(x: float) -> float:
+    return math.exp(-0.5 * x * x) / SQRT_2PI
+
+
+def black76_price_scalar(
+    F: float,
+    K: float,
+    T: float,
+    sigma: float,
+    right: str,
+    r: float = RISK_FREE_RATE,
+) -> float:
+    """Exact scalar Black-76 option price given forward F and time T (in years)."""
+    is_call = right == "C"
+    if T <= 1e-8:
+        return max(F - K, 0.0) if is_call else max(K - F, 0.0)
+
+    disc = math.exp(-r * T)
+    if sigma <= 1e-6 or F <= 1e-8 or K <= 1e-8:
+        return disc * (max(F - K, 0.0) if is_call else max(K - F, 0.0))
+
+    sqrt_T = math.sqrt(T)
+    vol_sqrt_T = sigma * sqrt_T
+    d1 = (math.log(F / K) + 0.5 * sigma * sigma * T) / vol_sqrt_T
+    d2 = d1 - vol_sqrt_T
+
+    if is_call:
+        return max(0.0, disc * (F * norm_cdf_scalar(d1) - K * norm_cdf_scalar(d2)))
+    return max(0.0, disc * (K * norm_cdf_scalar(-d2) - F * norm_cdf_scalar(-d1)))
+
+
+def black76_price_vec(
+    F: np.ndarray,
+    K: np.ndarray,
+    T: np.ndarray,
+    sigma: np.ndarray,
+    is_call: np.ndarray,
+    r: float = RISK_FREE_RATE,
+) -> np.ndarray:
+    """Vectorized Black-76 price supporting arbitrary broadcast shapes."""
+    T_safe = np.maximum(T, 1e-8)
+    sig_safe = np.maximum(sigma, 1e-5)
+    F_safe = np.maximum(F, 1e-6)
+    K_safe = np.maximum(K, 1e-6)
+
+    sqrt_T = np.sqrt(T_safe)
+    vol_sqrt_T = sig_safe * sqrt_T
+    d1 = (np.log(F_safe / K_safe) + 0.5 * sig_safe * sig_safe * T_safe) / vol_sqrt_T
+    d2 = d1 - vol_sqrt_T
+    disc = np.exp(-r * T_safe)
+
+    call_p = disc * (F_safe * norm_cdf(d1) - K_safe * norm_cdf(d2))
+    put_p = disc * (K_safe * norm_cdf(-d2) - F_safe * norm_cdf(-d1))
+    intrinsic = np.where(is_call, np.maximum(F_safe - K_safe, 0.0), np.maximum(K_safe - F_safe, 0.0))
+    val = np.where(is_call, call_p, put_p)
+    return np.maximum(0.0, np.where(T <= 1e-7, intrinsic, val))
+
+
+def black76_greeks_scalar(
+    F: float,
+    K: float,
+    dte: float,
+    sigma: float,
+    right: str,
+    r: float = RISK_FREE_RATE,
+    dF_dS: float = 1.0,
+    carry_rate: float = RISK_FREE_RATE,
+) -> Tuple[float, float, float, float, float]:
+    """
+    Analytical Black-76 price and spot-referenced Greeks:
+    Returns (price, delta_spot, gamma_spot, theta_per_day, vega_per_1pct).
+    """
+    is_call = right == "C"
+    if dte <= 1e-6:
+        intrinsic = max(F - K, 0.0) if is_call else max(K - F, 0.0)
+        if is_call:
+            delta = 1.0 if F > K else (0.5 if abs(F - K) < 1e-6 else 0.0)
+        else:
+            delta = -1.0 if F < K else (-0.5 if abs(F - K) < 1e-6 else 0.0)
+        return intrinsic, delta, 0.0, 0.0, 0.0
+
+    T = max(dte, 1e-5) / 365.0
+    sig = max(sigma, 1e-4)
+    F_safe = max(F, 1e-4)
+    K_safe = max(K, 1e-4)
+    sqrt_T = math.sqrt(T)
+    vol_sqrt_T = sig * sqrt_T
+    d1 = (math.log(F_safe / K_safe) + 0.5 * sig * sig * T) / vol_sqrt_T
+    d2 = d1 - vol_sqrt_T
+
+    nd1 = norm_cdf_scalar(d1)
+    nd2 = norm_cdf_scalar(d2)
+    pdf_d1 = norm_pdf_scalar(d1)
+    disc = math.exp(-r * T)
+
+    if is_call:
+        price = max(0.0, disc * (F_safe * nd1 - K_safe * nd2))
+        dV_dF = disc * nd1
+    else:
+        price = max(0.0, disc * (K_safe * (1.0 - nd2) - F_safe * (1.0 - nd1)))
+        dV_dF = -disc * (1.0 - nd1)
+
+    delta_spot = dV_dF * dF_dS
+    d2V_dF2 = disc * pdf_d1 / (F_safe * vol_sqrt_T)
+    gamma_spot = d2V_dF2 * (dF_dS * dF_dS)
+
+    # Time derivative holding spot constant: dV/dT = -r*V + disc*F*sig*pdf(d1)/(2*sqrt_T) + dV/dF * (carry_rate * F)
+    dV_dT = -r * price + disc * (F_safe * sig * pdf_d1) / (2.0 * sqrt_T) + dV_dF * (carry_rate * F_safe)
+    theta_per_day = -dV_dT / 365.0
+    vega_per_1pct = (disc * F_safe * pdf_d1 * sqrt_T) / 100.0
+
+    return price, delta_spot, gamma_spot, theta_per_day, vega_per_1pct
+
+
+def solve_black76_iv(
+    target_price: float,
+    F: float,
+    K: float,
+    T: float,
+    right: str,
+    r: float = RISK_FREE_RATE,
+    initial_guess: float = 0.20,
+) -> float:
+    """
+    Safeguarded Newton-Raphson + Bisection Black-76 implied volatility solver.
+    Reproduces target_price to within < 1e-7 whenever target_price >= discounted intrinsic.
+    """
+    if T <= 1e-7 or F <= 1e-6 or K <= 1e-6:
+        return max(0.01, initial_guess)
+
+    disc = math.exp(-r * T)
+    intrinsic_disc = disc * (max(F - K, 0.0) if right == "C" else max(K - F, 0.0))
+    upper_bound_price = disc * F if right == "C" else disc * K
+
+    if target_price <= intrinsic_disc + 1e-7:
+        return 0.001
+    if target_price >= upper_bound_price - 1e-6:
+        return 4.99
+
+    lo = 0.001
+    hi = 5.0
+    sigma = float(min(max(initial_guess if initial_guess > 0.005 else 0.20, lo), hi))
+    sqrt_T = math.sqrt(T)
+
+    for _ in range(40):
+        p = black76_price_scalar(F, K, T, sigma, right, r)
+        diff = p - target_price
+        if abs(diff) < 1e-7:
+            return sigma
+        if diff > 0:
+            hi = sigma
+        else:
+            lo = sigma
+
+        # Analytic vega (unscaled dV/dsigma)
+        d1 = (math.log(F / K) + 0.5 * sigma * sigma * T) / (sigma * sqrt_T)
+        vega_raw = disc * F * norm_pdf_scalar(d1) * sqrt_T
+        if vega_raw > 1e-8:
+            cand = sigma - diff / vega_raw
+            if lo < cand < hi:
+                sigma = cand
+            else:
+                sigma = 0.5 * (lo + hi)
+        else:
+            sigma = 0.5 * (lo + hi)
+
+    return 0.5 * (lo + hi)
+
+
+# =============================================================================
+# 3. IMPLIED FORWARD & DISCRETE DIVIDEND EXTRACTION + CHAIN CALIBRATION
+# =============================================================================
+
+def calibrate_chain_black76(
+    spot: float,
+    contracts: List[OptionContract],
+    r: float = RISK_FREE_RATE,
+    today_ref: Optional[date] = None,
+) -> Tuple[ForwardCurve, List[OptionContract]]:
+    """
+    1. Extracts market implied forward F_e for every expiration via median ATM Put-Call parity
+       across the 3 closest strikes where both Call and Put exist:
+         F_e = median_{K in ATM_3}(K + (C_mid(K) - P_mid(K)) * exp(r * T_e))
+    2. Detects discrete ex-dividend jumps automatically when:
+         F_next - F_prev * exp(r * dT) < -0.20
+       (including between spot at t=0 and the first expiration).
+    3. Solves exact Black-76 IV and spot-referenced Greeks for every contract so T+0
+       model mid matches market mid to < $0.01.
+    """
+    if today_ref is None:
+        today_ref = date.today()
+
+    by_exp: Dict[str, List[OptionContract]] = {}
+    for c in contracts:
+        by_exp.setdefault(c.expiration, []).append(c)
+
+    sorted_exps = sorted(by_exp.keys(), key=lambda e: by_exp[e][0].dte)
+
+    raw_forwards: List[Tuple[str, float, float, float]] = []  # (exp, dte, T, F_e)
+    for exp in sorted_exps:
+        opts = by_exp[exp]
+        dte = max(float(opts[0].dte), 1e-4)
+        T = dte / 365.0
+        calls_by_k = {round(o.strike, 4): o for o in opts if o.right == "C" and o.mid > 0}
+        puts_by_k = {round(o.strike, 4): o for o in opts if o.right == "P" and o.mid > 0}
+        common_k = sorted(set(calls_by_k.keys()) & set(puts_by_k.keys()), key=lambda k: abs(k - spot))
+
+        if common_k:
+            atm_3 = common_k[:3]
+            f_samples = [
+                k + (calls_by_k[k].mid - puts_by_k[k].mid) * math.exp(r * T)
+                for k in atm_3
+            ]
+            F_e = float(np.median(f_samples))
+        else:
+            F_e = spot * math.exp(r * T)
+
+        raw_forwards.append((exp, dte, T, max(F_e, 0.01)))
+
+    # Detect discrete ex-dividend jumps across (t=0 -> e_1) and adjacent (e_{k-1} -> e_k)
+    dividends: List[DiscreteDividendEvent] = []
+    prev_T = 0.0
+    prev_dte = 0.0
+    prev_F = spot
+
+    exp_div_step: Dict[str, Tuple[Optional[str], Optional[float], float]] = {}
+
+    for exp, dte, T, F_e in raw_forwards:
+        dT = max(T - prev_T, 0.0)
+        expected_no_div_F = prev_F * math.exp(r * dT)
+        jump = F_e - expected_no_div_F
+
+        if jump < -0.20:
+            # Place implied ex-div date midway between prev expiration and current expiration
+            div_dte = 0.5 * (prev_dte + dte)
+            div_T = div_dte / 365.0
+            # Discount jump at T back to div_T so F_next = F_prev*exp(r*dT) - D*exp(r*(T - div_T))
+            div_amount = (-jump) * math.exp(-r * max(T - div_T, 0.0))
+            div_date_str = (today_ref + timedelta(days=int(round(div_dte)))).isoformat()
+            div_ev = DiscreteDividendEvent(
+                div_date=div_date_str,
+                dte=div_dte,
+                T=div_T,
+                amount=div_amount,
+            )
+            dividends.append(div_ev)
+            exp_div_step[exp] = (div_date_str, div_dte, div_amount)
+        else:
+            exp_div_step[exp] = (None, None, 0.0)
+
+        prev_T = T
+        prev_dte = dte
+        prev_F = F_e
+
+    curve_map: Dict[str, ExpirationForwardInfo] = {}
+    for exp, dte, T, F_e in raw_forwards:
+        pv_divs = sum(d.amount * math.exp(-r * d.T) for d in dividends if d.dte <= dte + 1e-6)
+        cum_divs = sum(d.amount for d in dividends if d.dte <= dte + 1e-6)
+        stripped_spot = max(spot - pv_divs, 1e-4)
+        carry_rate = math.log(max(F_e, 1e-4) / stripped_spot) / T if T > 1e-7 else r
+        div_date_str, div_dte, step_div_amt = exp_div_step[exp]
+
+        # Inherit latest upcoming ex-div date if a dividend occurred on or before this expiration
+        latest_div = next((d for d in reversed(dividends) if d.dte <= dte + 1e-6), None)
+        curve_map[exp] = ExpirationForwardInfo(
+            expiration=exp,
+            dte=dte,
+            T=T,
+            forward=F_e,
+            carry_rate=carry_rate,
+            implied_div_date=div_date_str or (latest_div.div_date if latest_div else None),
+            implied_div_dte=div_dte if div_dte is not None else (latest_div.dte if latest_div else None),
+            implied_div_amount=step_div_amt,
+            cumulative_div_amount=cum_divs,
+        )
+
+    curve = ForwardCurve(spot=spot, risk_free_rate=r, by_exp=curve_map, dividends=dividends)
+
+    # Calibrate every contract's Black-76 IV and spot-referenced Greeks
+    for exp, opts in by_exp.items():
+        info = curve.by_exp[exp]
+        dF_dS = curve.dF_dS(exp, 0.0)
+        for c in opts:
+            c.forward = info.forward
+            iv_solved = solve_black76_iv(c.mid, info.forward, c.strike, info.T, c.right, r, c.iv)
+            _, delta, gamma, theta, vega = black76_greeks_scalar(
+                info.forward,
+                c.strike,
+                info.dte,
+                iv_solved,
+                c.right,
+                r,
+                dF_dS=dF_dS,
+                carry_rate=info.carry_rate,
+            )
+            c.iv = iv_solved
+            c.delta = delta
+            c.gamma = gamma
+            c.theta = theta
+            c.vega = vega
+
+        atm_opt = min(opts, key=lambda o: abs(o.strike - info.forward))
+        info.atm_iv = atm_opt.iv
+
+    return curve, contracts
+
+
+# =============================================================================
+# 4. PER-EXPIRATION CUMULATIVE DEFINED-RISK & BROKER BPR ENGINE
+# =============================================================================
+
+def verify_cumulative_defined_risk(
+    legs: Sequence[Tuple[OptionContract, int]],
+) -> Tuple[bool, List[dict]]:
+    """
+    Strictly verifies defined risk across EVERY expiration E_1 < E_2 < ... < E_m:
+      sum_{exp_i >= E_k, right == 'C'} q_i >= 0
+      sum_{exp_i >= E_k, right == 'P'} q_i >= 0
+    Bans naked reverse calendars where an earlier-expiring long leg covers a back-month short.
+    """
+    if not legs:
+        return True, []
+
+    exp_dte_map: Dict[str, float] = {}
+    for c, q in legs:
+        if q != 0:
+            exp_dte_map[c.expiration] = c.dte
+
+    sorted_exps = sorted(exp_dte_map.keys(), key=lambda e: (exp_dte_map[e], e))
+    diagnostics = []
+    all_ok = True
+
+    for ek in sorted_exps:
+        dte_k = exp_dte_map[ek]
+        cum_calls = sum(
+            q for c, q in legs if q != 0 and c.right == "C" and (c.dte > dte_k + 1e-6 or c.expiration >= ek)
+        )
+        cum_puts = sum(
+            q for c, q in legs if q != 0 and c.right == "P" and (c.dte > dte_k + 1e-6 or c.expiration >= ek)
+        )
+        if cum_calls < 0 or cum_puts < 0:
+            all_ok = False
+        diagnostics.append(
+            {
+                "expiration": ek,
+                "dte": round(dte_k, 2),
+                "cum_calls": int(cum_calls),
+                "cum_puts": int(cum_puts),
+                "ok": cum_calls >= 0 and cum_puts >= 0,
+            }
+        )
+
+    return all_ok, diagnostics
+
+
+def _pair_spread_width_penalty(
+    legs: Sequence[Tuple[OptionContract, int]], right: str
+) -> float:
+    """
+    Matches every short leg from latest expiration backwards with a covering long leg
+    whose expiration >= short leg's expiration, returning worst-case spread/reverse-diagonal
+    width risk in USD.
+    """
+    shorts: List[OptionContract] = []
+    longs: List[OptionContract] = []
+    for c, q in legs:
+        if c.right != right or q == 0:
+            continue
+        if q < 0:
+            shorts.extend([c] * (-q))
+        else:
+            longs.extend([c] * q)
+
+    if not shorts:
+        return 0.0
+
+    # Sort shorts from latest expiration to earliest; within expiration sort extreme strikes first
+    if right == "C":
+        shorts.sort(key=lambda c: (-c.dte, c.strike))
+        avail_longs = sorted(longs, key=lambda c: (c.dte, c.strike))
+    else:
+        shorts.sort(key=lambda c: (-c.dte, -c.strike))
+        avail_longs = sorted(longs, key=lambda c: (c.dte, -c.strike))
+
+    same_exp_net_width = 0.0
+    cross_exp_penalty = 0.0
+
+    for sc in shorts:
+        # Find best valid covering long leg with dte >= sc.dte (preferring same expiration first, then closest strike)
+        candidates = [
+            (idx, lc)
+            for idx, lc in enumerate(avail_longs)
+            if lc.dte + 1e-6 >= sc.dte and lc.expiration >= sc.expiration
+        ]
+        if not candidates:
+            return 1e9  # Uncovered back-month short!
+
+        best_idx, best_lc = min(
+            candidates,
+            key=lambda item: (
+                0 if item[1].expiration == sc.expiration else 1,
+                max(0.0, (item[1].strike - sc.strike) if right == "C" else (sc.strike - item[1].strike)),
+                abs(item[1].strike - sc.strike),
+            ),
+        )
+        avail_longs.pop(best_idx)
+
+        if right == "C":
+            width_diff = (best_lc.strike - sc.strike) * 100.0
+        else:
+            width_diff = (sc.strike - best_lc.strike) * 100.0
+
+        if best_lc.expiration == sc.expiration:
+            same_exp_net_width += width_diff
+        else:
+            # Cross-expiration reverse diagonal cannot credit ITM back-month intrinsic linearly against short
+            cross_exp_penalty += max(0.0, width_diff)
+
+    return max(0.0, same_exp_net_width) + cross_exp_penalty
+
+
+def estimate_defined_risk_capital(
+    legs: Sequence[Tuple[OptionContract, int]],
+    spot: float,
+    curve: Optional[ForwardCurve] = None,
+) -> Tuple[float, bool]:
+    """
+    Enforces strict per-expiration cumulative defined risk AND accurate broker BPR:
+      - Net debit + worst-case spread width / reverse-diagonal strike-width penalty
+      - Dense stress-grid max loss across every expiration milestone
+    """
+    is_defined, _ = verify_cumulative_defined_risk(legs)
+    if not is_defined:
+        return 1e9, False
+
+    net_debit = sum(c.mid * q for c, q in legs) * 100.0
+    call_width_risk = _pair_spread_width_penalty(legs, "C")
+    put_width_risk = _pair_spread_width_penalty(legs, "P")
+    if call_width_risk >= 1e8 or put_width_risk >= 1e8:
+        return 1e9, False
+
+    # Dense stress grid across extreme crashes and melt-ups at front expiration
+    S_grid = np.concatenate(
+        [
+            np.array([max(0.5, spot * 0.15), spot * 0.40, spot * 0.65]),
+            np.linspace(spot * 0.75, spot * 1.25, 101),
+            np.array([spot * 1.45, spot * 1.80, spot * 2.50]),
+        ]
+    )
+
+    front_dte = min(c.dte for c, q in legs if q != 0)
+    val_front = np.zeros_like(S_grid)
+    r = curve.risk_free_rate if curve else RISK_FREE_RATE
+
+    for c, q in legs:
+        if q == 0:
+            continue
+        rem_dte = max(c.dte - front_dte, 0.0)
+        rem_T = rem_dte / 365.0
+        F_grid = (
+            curve.project_forward(c.expiration, S_grid, front_dte)
+            if curve is not None
+            else S_grid * math.exp(r * rem_T)
+        )
+        # Stress long remaining back legs with -12% relative IV crush
+        sig = np.full_like(S_grid, max(c.iv * (0.88 if (rem_T > 0 and q > 0) else 1.0), 0.04))
+        is_c = np.full_like(S_grid, c.right == "C", dtype=bool)
+        p = black76_price_vec(F_grid, np.full_like(S_grid, c.strike), np.full_like(S_grid, rem_T), sig, is_c, r)
+        val_front += q * p * 100.0
+
+    worst_loss_front = max(0.0, float(-np.min(val_front - net_debit)))
+
+    # Broker BPR: net_debit + max(call_width_risk, put_width_risk) handles both credit spreads
+    # (width - credit) and debit reverse diagonals (debit + width penalty)
+    spread_collateral = max(call_width_risk, put_width_risk)
+    broker_bpr = max(0.0, net_debit + spread_collateral, max(net_debit, 0.0))
+    capital = max(worst_loss_front, broker_bpr, max(net_debit, 0.0), 50.0)
+    return round(capital, 2), True
+
+
+# =============================================================================
+# 5. VECTORIZED STRUCTURE PRICING (SPOT-VOL + TERM TILT + PER-LEG IV)
+# =============================================================================
+
+def price_structure_grid(
+    legs: Sequence[Tuple[OptionContract, int]],
+    spot: float,
+    S_grid: np.ndarray,
+    days_forward: float,
+    curve: Optional[ForwardCurve] = None,
+    spot_vol_beta: float = -1.2,
+    manual_iv_shift: float = 0.0,
+    term_tilt: float = 0.0,
+    per_leg_iv_offsets: Optional[Dict[str, float]] = None,
+    entry_slippage_frac: float = 0.30,
+    exit_slippage_frac: float = 0.15,
+    custom_entry_cost: Optional[float] = None,
+) -> np.ndarray:
+    """
+    Computes realistic P&L across S_grid at T + days_forward using Implied-Forward Black-76:
+      - Per-expiration forward projection F_e(S, days_forward) accounting for crossed dividends
+      - Spot-vol correlation beta scaled by sqrt(30 / max(DTE, 2))
+      - Optional term-structure tilt (shifts front IV relative to back IV)
+      - Entry/exit bid-ask slippage
+    """
+    if custom_entry_cost is not None:
+        entry_cost = custom_entry_cost
+    else:
+        entry_cost = 0.0
+        for c, q in legs:
+            half_sp = max(0.0, (c.ask - c.bid) * 0.5)
+            fill = c.mid + (entry_slippage_frac * half_sp if q > 0 else -entry_slippage_frac * half_sp)
+            entry_cost += q * fill * 100.0
+
+    rel_move = (S_grid - spot) / max(spot, 1e-4)
+    total_val = np.zeros_like(S_grid, dtype=float)
+    r = curve.risk_free_rate if curve else RISK_FREE_RATE
+
+    dtes = [c.dte for c, q in legs if q != 0]
+    min_dte = min(dtes) if dtes else 1.0
+    max_dte = max(dtes) if dtes else 30.0
+    dte_span = max(max_dte - min_dte, 1.0)
+    front_dte, front_atm_iv = front_reference(legs, curve, per_leg_iv_offsets)
+
+    for c, q in legs:
+        if q == 0:
+            continue
+        rem_dte = max(c.dte - days_forward, 0.0)
+        rem_T = rem_dte / 365.0
+        F_grid = (
+            curve.project_forward(c.expiration, S_grid, days_forward)
+            if curve is not None
+            else S_grid * math.exp(r * rem_T)
+        )
+
+        term_mult = min(2.4, math.sqrt(30.0 / max(c.dte, 2.0)))
+        # Term tilt: +tilt raises front-month IV and lowers back-month IV linearly across structure span
+        tilt_weight = 1.0 - 2.0 * ((c.dte - min_dte) / dte_span) if len(set(dtes)) > 1 else 0.0
+        leg_offset = per_leg_iv_offsets.get(c.symbol, 0.0) if per_leg_iv_offsets else 0.0
+        base_iv = forward_variance_conserved_iv(
+            c.iv + leg_offset, c.dte, front_dte, front_atm_iv, days_forward
+        )
+
+        iv_delta = (spot_vol_beta * rel_move) * term_mult + manual_iv_shift + term_tilt * tilt_weight
+        sig_grid = np.clip(base_iv + iv_delta, 0.01, 2.50)
+
+        is_c = np.full_like(S_grid, c.right == "C", dtype=bool)
+        p = black76_price_vec(
+            F_grid,
+            np.full_like(S_grid, c.strike),
+            np.full_like(S_grid, rem_T),
+            sig_grid,
+            is_c,
+            r,
+        )
+        exit_drag = max(0.0, (c.ask - c.bid) * exit_slippage_frac) if rem_dte > 1e-6 else 0.0
+        p_adj = np.maximum(0.0, p - exit_drag if q > 0 else p + exit_drag)
+        total_val += q * p_adj * 100.0
+
+    return total_val - entry_cost
+
+
+# =============================================================================
+# 6. AUTOMATED 6-GATE "TRUTH AUDIT" ENGINE
+# =============================================================================
+
+def run_truth_audit(
+    legs: Sequence[Tuple[OptionContract, int]],
+    spot: float,
+    curve: ForwardCurve,
+    capital: float,
+    iv_shock_dollars: float,
+    max_profit: float,
+    pnl_atm: float,
+    buffer_pct: float,
+    lower_trigger: Optional[float],
+    upper_trigger: Optional[float],
+) -> dict:
+    """
+    Runs the 6 mandatory quantitative truth gates and returns structured PASS | WARN | FAIL
+    verdicts + human-readable mathematical explanations.
+    """
+    gates: List[dict] = []
+
+    # 1. Parity Integrity: |Model_T0_NoSlippage(spot) - Market_Mid_Value| <= $0.50
+    S_spot = np.array([spot], dtype=float)
+    t0_mid_pnl = float(
+        price_structure_grid(
+            legs,
+            spot,
+            S_spot,
+            days_forward=0.0,
+            curve=curve,
+            spot_vol_beta=0.0,
+            manual_iv_shift=0.0,
+            entry_slippage_frac=0.0,
+            exit_slippage_frac=0.0,
+        )[0]
+    )
+    parity_err = abs(t0_mid_pnl)
+    if parity_err <= 0.50:
+        p_status = "PASS"
+        p_detail = f"Black-76 implied-forward T+0 model reproduces market mid within ${parity_err:.2f} (<= $0.50 limit)."
+    elif parity_err <= 1.50:
+        p_status = "WARN"
+        p_detail = f"Minor T+0 model-vs-market discrepancy of ${parity_err:.2f} (tick rounding or wide quotes)."
+    else:
+        p_status = "FAIL"
+        p_detail = f"Pricing mirage alert: T+0 model deviates from market mid by ${parity_err:.2f} (> $1.50)."
+    gates.append(
+        {
+            "id": "parity_integrity",
+            "label": "Parity",
+            "status": p_status,
+            "value": f"${parity_err:.2f}",
+            "detail": p_detail,
+        }
+    )
+
+    # 2. Defined Risk: Cumulative Call & Put qty >= 0 at EVERY expiration milestone
+    def_ok, def_diag = verify_cumulative_defined_risk(legs)
+    if def_ok:
+        dr_status = "PASS"
+        dr_val = f"{len(def_diag)}/{len(def_diag)} Exps"
+        dr_detail = "Cumulative remaining Call & Put quantities stay >= 0 across every expiration milestone."
+    else:
+        bad = [d for d in def_diag if not d["ok"]]
+        first_bad = bad[0]
+        dr_status = "FAIL"
+        dr_val = f"Naked @ {first_bad['expiration']}"
+        dr_detail = (
+            f"Uncovered back-month risk at/after {first_bad['expiration']} "
+            f"(remaining Calls={first_bad['cum_calls']}, Puts={first_bad['cum_puts']})."
+        )
+    gates.append(
+        {
+            "id": "defined_risk",
+            "label": "Defined Risk",
+            "status": dr_status,
+            "value": dr_val,
+            "detail": dr_detail,
+        }
+    )
+
+    # 3. Volatility Agnosticism: iv_shock_span (+-2% parallel IV shift) as % of capital
+    cap_denom = max(capital, 50.0)
+    iv_span_pct = (iv_shock_dollars / cap_denom) * 100.0
+    if iv_span_pct <= 15.0:
+        va_status = "PASS"
+        va_detail = f"+/-2% parallel IV shift moves P&L by ${iv_shock_dollars:.0f} ({iv_span_pct:.1f}% of capital <= 15%)."
+    elif iv_span_pct <= 30.0:
+        va_status = "WARN"
+        va_detail = f"Moderate vega exposure: +/-2% IV shift moves P&L by ${iv_shock_dollars:.0f} ({iv_span_pct:.1f}% of capital)."
+    else:
+        va_status = "FAIL"
+        va_detail = f"Hidden vega bomb: +/-2% IV shift swings P&L by ${iv_shock_dollars:.0f} ({iv_span_pct:.1f}% of capital > 30%)."
+    gates.append(
+        {
+            "id": "vol_agnostic",
+            "label": "Vol Agnostic",
+            "status": va_status,
+            "value": f"{iv_span_pct:.1f}% Cap",
+            "detail": va_detail,
+        }
+    )
+
+    # 4. Dividend Assignment Guard
+    div_traps_fail = []
+    div_traps_warn = []
+    for c, q in legs:
+        if c.right == "C" and q < 0 and c.strike <= spot * 1.02:
+            info = curve.by_exp.get(c.expiration)
+            cum_div = info.cumulative_div_amount if info else 0.0
+            if cum_div > 0.05:
+                intrinsic = max(0.0, spot - c.strike)
+                extrinsic = max(0.0, c.mid - intrinsic)
+                if extrinsic <= cum_div:
+                    div_traps_fail.append(
+                        f"Short {c.expiration} {c.strike:g}C extrinsic (${extrinsic:.2f}) <= upcoming div (${cum_div:.2f})"
+                    )
+                elif extrinsic <= cum_div * 1.40:
+                    div_traps_warn.append(
+                        f"Short {c.expiration} {c.strike:g}C extrinsic (${extrinsic:.2f}) near upcoming div (${cum_div:.2f})"
+                    )
+
+    if div_traps_fail:
+        dg_status = "FAIL"
+        dg_val = "Ex-Div Trap"
+        dg_detail = "; ".join(div_traps_fail)
+    elif div_traps_warn:
+        dg_status = "WARN"
+        dg_val = "Watch Ex-Div"
+        dg_detail = "; ".join(div_traps_warn)
+    else:
+        total_divs = sum(d.amount for d in curve.dividends)
+        dg_status = "PASS"
+        dg_val = "Div Safe" if total_divs > 0 else "No Ex-Div"
+        dg_detail = (
+            f"Checked against ${total_divs:.2f} implied ex-dividend schedule; no short call assignment traps."
+            if total_divs > 0
+            else "No discrete ex-dividend drop detected across active expirations."
+        )
+    gates.append(
+        {
+            "id": "dividend_guard",
+            "label": "Div Safe",
+            "status": dg_status,
+            "value": dg_val,
+            "detail": dg_detail,
+        }
+    )
+
+    # 5. Liquidity & Slippage
+    total_ba_dollars = sum(abs(q) * max(0.0, c.ask - c.bid) * 100.0 for c, q in legs if q != 0)
+    entry_slip_dollars = 0.5 * 0.30 * total_ba_dollars
+    low_oi_legs = [f"{c.strike:g}{c.right} (OI {c.oi})" for c, q in legs if q != 0 and c.oi < 50]
+    wide_legs = [
+        f"{c.strike:g}{c.right} ({((c.ask - c.bid) / max(c.mid, 0.05)) * 100:.0f}%)"
+        for c, q in legs
+        if q != 0 and ((c.ask - c.bid) / max(c.mid, 0.05)) > 0.10
+    ]
+    very_wide_legs = [
+        c for c, q in legs if q != 0 and ((c.ask - c.bid) / max(c.mid, 0.05)) > 0.22
+    ]
+    ba_vs_maxp = (total_ba_dollars / max(max_profit, 1.0)) * 100.0 if max_profit > 0 else 999.0
+
+    if max_profit <= 0 or very_wide_legs or ba_vs_maxp > 75.0:
+        lq_status = "FAIL"
+        lq_val = f"{min(ba_vs_maxp, 999):.0f}% B/A"
+        lq_detail = (
+            f"Full bid-ask width (${total_ba_dollars:.0f}, entry slip ~${entry_slip_dollars:.0f}) consumes "
+            f"{ba_vs_maxp:.0f}% of realistic max profit."
+        )
+    elif low_oi_legs or wide_legs or ba_vs_maxp > 35.0:
+        lq_status = "WARN"
+        lq_val = f"{ba_vs_maxp:.0f}% B/A"
+        reasons = []
+        if low_oi_legs:
+            reasons.append("Low OI: " + ", ".join(low_oi_legs))
+        if wide_legs:
+            reasons.append("Spread >10% mid: " + ", ".join(wide_legs))
+        if ba_vs_maxp > 35.0:
+            reasons.append(f"Total bid-ask width is {ba_vs_maxp:.0f}% of realistic max profit")
+        lq_detail = "; ".join(reasons)
+    else:
+        lq_status = "PASS"
+        lq_val = f"{ba_vs_maxp:.0f}% B/A"
+        lq_detail = f"Tight spreads (${total_ba_dollars:.0f} total width, {ba_vs_maxp:.0f}% of max profit) and OI >= 50 on all legs."
+    gates.append(
+        {
+            "id": "liquidity_slippage",
+            "label": "Liquidity",
+            "status": lq_status,
+            "value": lq_val,
+            "detail": lq_detail,
+        }
+    )
+
+    # 6. Exit Clarity & Buffer Geometry
+    low_dist_pct = ((spot - lower_trigger) / spot * 100.0) if lower_trigger else 99.0
+    high_dist_pct = ((upper_trigger - spot) / spot * 100.0) if upper_trigger else 99.0
+    min_trig_dist = min(low_dist_pct, high_dist_pct)
+
+    if pnl_atm <= 0 or buffer_pct < 0.8:
+        ex_status = "FAIL"
+        ex_val = f"{buffer_pct:.1f}% Buf"
+        ex_detail = f"Negative ATM P&L (${pnl_atm:.0f}) or collapsed profit tent ({buffer_pct:.1f}% width)."
+    elif buffer_pct < 2.0 or min_trig_dist < 0.9:
+        ex_status = "WARN"
+        ex_val = f"{buffer_pct:.1f}% Buf"
+        ex_detail = f"Narrow profit buffer ({buffer_pct:.1f}%) or tight -5% stop trigger ({min_trig_dist:.1f}% from spot)."
+    else:
+        ex_status = "PASS"
+        ex_val = f"{buffer_pct:.1f}% Buf"
+        low_s = f"${lower_trigger:.2f}" if lower_trigger else "Protected"
+        high_s = f"${upper_trigger:.2f}" if upper_trigger else "Protected"
+        ex_detail = f"Positive ATM tent (+${pnl_atm:.0f}), {buffer_pct:.1f}% green buffer, clean triggers ({low_s} / {high_s})."
+    gates.append(
+        {
+            "id": "exit_clarity",
+            "label": "Triggers",
+            "status": ex_status,
+            "value": ex_val,
+            "detail": ex_detail,
+        }
+    )
+
+    statuses = [g["status"] for g in gates]
+    if "FAIL" in statuses:
+        overall = "FAIL"
+    elif "WARN" in statuses:
+        overall = "WARN"
+    else:
+        overall = "PASS"
+
+    pass_count = sum(1 for s in statuses if s == "PASS")
+    return {
+        "overall": overall,
+        "pass_count": pass_count,
+        "warn_count": sum(1 for s in statuses if s == "WARN"),
+        "fail_count": sum(1 for s in statuses if s == "FAIL"),
+        "gates": gates,
+    }
+
+
+# =============================================================================
+# 7. CANDIDATE SCORING & FULL METRIC PACKAGING
+# =============================================================================
+
+def evaluate_candidate(
+    name: str,
+    family: str,
+    legs: List[Tuple[OptionContract, int]],
+    spot: float,
+    curve: ForwardCurve,
+    hold_days: float,
+    spot_vol_beta: float,
+    max_capital: float = 0.0,
+) -> Optional[dict]:
+    """
+    Evaluates a multi-leg candidate under Implied-Forward Black-76, enforcing:
+      - Strict per-expiration cumulative defined risk
+      - Realistic spot-vol correlation & entry/exit bid-ask slippage
+      - Parallel +-2% IV regime shock stress test (iv_shock_span)
+      - Full 6-Gate Truth Audit attachment
+    """
+    clean_legs = [(c, int(q)) for c, q in legs if int(q) != 0]
+    if not clean_legs:
+        return None
+
+    capital, is_defined = estimate_defined_risk_capital(clean_legs, spot, curve)
+    if not is_defined:
+        return None
+    if max_capital > 0 and capital > max_capital:
+        return None
+
+    front_dte = min(c.dte for c, _ in clean_legs)
+    eval_days = min(max(hold_days, 0.05), front_dte)
+
+    atm_contracts = sorted(clean_legs, key=lambda x: abs(x[0].strike - spot))
+    sigma_ref = max(0.10, min(0.65, atm_contracts[0][0].iv))
+    T_eval = max(eval_days, 0.25) / 365.0
+    sd_move = spot * sigma_ref * math.sqrt(T_eval)
+    grid_half = max(spot * 0.06, 3.2 * sd_move)
+
+    S_grid = np.linspace(max(1.0, spot - grid_half), spot + grid_half, 161)
+    z = (np.log(S_grid / spot) + 0.5 * sigma_ref * sigma_ref * T_eval) / (sigma_ref * math.sqrt(T_eval))
+    weights = norm_pdf(z) / S_grid
+    weights /= np.sum(weights)
+
+    pnl_real = price_structure_grid(
+        clean_legs, spot, S_grid, eval_days, curve=curve, spot_vol_beta=spot_vol_beta, manual_iv_shift=0.0
+    )
+    pnl_t0 = price_structure_grid(
+        clean_legs, spot, S_grid, 0.0, curve=curve, spot_vol_beta=spot_vol_beta, manual_iv_shift=0.0
+    )
+    pnl_iv_up = price_structure_grid(
+        clean_legs, spot, S_grid, eval_days, curve=curve, spot_vol_beta=spot_vol_beta, manual_iv_shift=+0.02
+    )
+    pnl_iv_dn = price_structure_grid(
+        clean_legs, spot, S_grid, eval_days, curve=curve, spot_vol_beta=spot_vol_beta, manual_iv_shift=-0.02
+    )
+
+    pop = float(np.sum(weights[pnl_real > 0.0])) * 100.0
+    ev = float(np.sum(weights * pnl_real))
+    roc_ev = (ev / capital) * 100.0
+    max_profit = float(np.max(pnl_real))
+    worst_in_grid = float(np.min(pnl_real))
+
+    idx_dn1 = int(np.argmin(np.abs(S_grid - (spot - sd_move))))
+    idx_up1 = int(np.argmin(np.abs(S_grid - (spot + sd_move))))
+    idx_atm = int(np.argmin(np.abs(S_grid - spot)))
+    pnl_atm = float(pnl_real[idx_atm])
+    pnl_dn1 = float(pnl_real[idx_dn1])
+    pnl_up1 = float(pnl_real[idx_up1])
+
+    # Contiguous green profit zone around or nearest spot
+    green_idx = np.where(pnl_real > 0)[0]
+    if len(green_idx) > 0:
+        splits = np.where(np.diff(green_idx) > 1)[0] + 1
+        segments = np.split(green_idx, splits)
+        best_seg = max(segments, key=lambda seg: (idx_atm in seg, len(seg)))
+        lower_be = float(S_grid[best_seg[0]])
+        upper_be = float(S_grid[best_seg[-1]])
+        buffer_pct = ((upper_be - lower_be) / spot) * 100.0
+    else:
+        lower_be, upper_be, buffer_pct = spot, spot, 0.0
+
+    # Stop-loss / danger trigger levels where realistic P&L breaches -5% of capital (min $35)
+    stop_thresh = -max(35.0, 0.05 * capital)
+    left_side = np.where((S_grid < spot) & (pnl_real <= stop_thresh))[0]
+    right_side = np.where((S_grid > spot) & (pnl_real <= stop_thresh))[0]
+    lower_trigger = float(S_grid[left_side[-1]]) if len(left_side) > 0 else None
+    upper_trigger = float(S_grid[right_side[0]]) if len(right_side) > 0 else None
+
+    # True volatility agnosticism: max core P&L span across +-2% parallel IV shock
+    core_mask = (S_grid >= spot - sd_move) & (S_grid <= spot + sd_move)
+    if np.any(core_mask):
+        iv_shock_span = float(np.mean(np.abs(pnl_iv_up[core_mask] - pnl_iv_dn[core_mask])))
+        t0_core_min = float(np.min(pnl_t0[core_mask]))
+        t0_std = float(np.std(pnl_t0[core_mask]))
+    else:
+        iv_shock_span = abs(float(pnl_iv_up[idx_atm]) - float(pnl_iv_dn[idx_atm]))
+        t0_core_min = 0.0
+        t0_std = 999.0
+
+    iv_sensitivity = iv_shock_span / max(capital, 100.0)
+
+    # Net position Greeks (per position in USD / shares convention: delta*100 or per-contract?
+    # Keep standard per-lot contract delta/gamma + dollar theta/vega/wvega matching trading terminals)
+    net_delta = sum(c.delta * q for c, q in clean_legs) * 100.0
+    net_gamma = sum(c.gamma * q for c, q in clean_legs) * 100.0
+    net_theta = sum(c.theta * q for c, q in clean_legs) * 100.0
+    net_vega = sum(c.vega * q for c, q in clean_legs) * 100.0
+    net_wvega = sum(c.weighted_vega * q for c, q in clean_legs) * 100.0
+    net_debit = sum(c.mid * q for c, q in clean_legs) * 100.0
+
+    audit = run_truth_audit(
+        legs=clean_legs,
+        spot=spot,
+        curve=curve,
+        capital=capital,
+        iv_shock_dollars=iv_shock_span,
+        max_profit=max_profit,
+        pnl_atm=pnl_atm,
+        buffer_pct=buffer_pct,
+        lower_trigger=lower_trigger,
+        upper_trigger=upper_trigger,
+    )
+
+    audit_bonus = (
+        14.0 if audit["overall"] == "PASS" else (0.0 if audit["overall"] == "WARN" else -35.0)
+    )
+
+    score = (
+        pop * 1.35
+        + min(buffer_pct, 16.0) * 3.8
+        + float(np.clip(roc_ev, -15.0, 25.0)) * 4.5
+        + (12.0 if pnl_dn1 > 0 else -6.0)
+        + (12.0 if pnl_up1 > 0 else -6.0)
+        + (10.0 if pnl_atm > 0 else -18.0)
+        + audit_bonus
+        - iv_sensitivity * 42.0
+        - (abs(net_wvega) / max(capital, 100.0)) * 18.0
+        - (abs(t0_core_min) / max(capital, 100.0)) * 35.0
+        - (t0_std / max(capital, 100.0)) * 22.0
+    )
+
+    exps_used = sorted(list({c.expiration for c, _ in clean_legs}))
+    sig_str = "|".join(f"{c.symbol}:{q}" for c, q in sorted(clean_legs, key=lambda x: x[0].symbol))
+    cid = f"{family}_{abs(hash(sig_str)) % 10_000_000:07d}"
+
+    return {
+        "id": cid,
+        "name": name,
+        "family": family,
+        "num_exps": len(exps_used),
+        "expirations": exps_used,
+        "legs": [
+            {
+                "symbol": c.symbol,
+                "expiration": c.expiration,
+                "dte": round(c.dte, 4),
+                "strike": round(c.strike, 2),
+                "right": c.right,
+                "qty": int(q),
+                "bid": round(c.bid, 2),
+                "ask": round(c.ask, 2),
+                "mid": round(c.mid, 4),
+                "entry_price": round(
+                    c.mid + (0.30 * (c.ask - c.bid) * 0.5 if q > 0 else -0.30 * (c.ask - c.bid) * 0.5),
+                    2,
+                ),
+                "iv": round(c.iv * 100.0, 2),
+                "delta": round(c.delta, 4),
+                "gamma": round(c.gamma, 5),
+                "theta": round(c.theta, 4),
+                "vega": round(c.vega, 4),
+                "weighted_vega": round(c.weighted_vega, 4),
+                "oi": int(c.oi),
+                "volume": int(c.volume),
+                "forward": round(c.forward, 4),
+            }
+            for c, q in clean_legs
+        ],
+        "capital": round(capital, 2),
+        "net_debit": round(net_debit, 2),
+        "pop": round(pop, 1),
+        "ev": round(ev, 2),
+        "roc_ev": round(roc_ev, 2),
+        "max_profit": round(max_profit, 2),
+        "worst_grid": round(worst_in_grid, 2),
+        "pnl_atm": round(pnl_atm, 2),
+        "pnl_dn1": round(pnl_dn1, 2),
+        "pnl_up1": round(pnl_up1, 2),
+        "lower_be": round(lower_be, 2),
+        "upper_be": round(upper_be, 2),
+        "buffer_pct": round(buffer_pct, 2),
+        "lower_trigger": round(lower_trigger, 2) if lower_trigger else None,
+        "upper_trigger": round(upper_trigger, 2) if upper_trigger else None,
+        "iv_shock_span": round(iv_shock_span, 2),
+        "net_delta": round(net_delta, 2),
+        "net_gamma": round(net_gamma, 3),
+        "net_theta": round(net_theta, 2),
+        "net_vega": round(net_vega, 2),
+        "net_wvega": round(net_wvega, 2),
+        "score": round(float(score), 2),
+        "eval_days": round(eval_days, 4),
+        "audit": audit,
+        "_raw_legs": clean_legs,
+    }

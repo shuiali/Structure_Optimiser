@@ -1,0 +1,360 @@
+import React, { useEffect, useMemo } from 'react';
+import {
+  AlertCircle,
+  BookmarkPlus,
+  Copy,
+  Download,
+  RefreshCw,
+} from 'lucide-react';
+import { computeFullPayoffBundle, EvalParams } from './math/black76';
+import { LegBuilderDock } from './components/LegBuilderDock';
+import { PaperTradeDesk, SavePaperPositionDrawer } from './components/PaperTradeDesk';
+import { PayoffChartCanvas } from './components/PayoffChartCanvas';
+import { ScannerSidebar } from './components/ScannerSidebar';
+import { TimeAndVolControls } from './components/TimeAndVolControls';
+import { TopCommandBar } from './components/TopCommandBar';
+import { TruthAuditBar } from './components/TruthAuditBar';
+import { useAppStore } from './store/useAppStore';
+
+export const App: React.FC = () => {
+  const {
+    activeTab,
+    paperDrawerOpen,
+    symbol,
+    spot,
+    forwardCurve,
+    activeName,
+    activeLegs,
+    minutesForward,
+    tradingHoursOnly,
+    globalIvOffsetPct,
+    spotVolBeta,
+    termTiltPct,
+    useRealisticSlippage,
+    zoomMinPrice,
+    zoomMaxPrice,
+    scanError,
+    fallbackWarning,
+    candidates,
+    setField,
+    runScan,
+    cloneActiveToCustom,
+    refreshActiveMarks,
+    fetchPaperPortfolio,
+  } = useAppStore();
+
+  // Initial health check, initial scan, and paper portfolio load on startup
+  useEffect(() => {
+    fetch('/api/health')
+      .then((r) => r.json())
+      .then((d) => {
+        if (d.has_env_credentials) {
+          useAppStore.getState().setField('hasEnvCredentials', true);
+        }
+      })
+      .catch(() => {});
+
+    runScan();
+    fetchPaperPortfolio();
+  }, [runScan, fetchPaperPortfolio]);
+
+  const frontDte = useMemo(() => {
+    const enabled = activeLegs.filter((l) => l.enabled && l.qty !== 0);
+    if (enabled.length === 0) return 7.0;
+    return Math.max(0.25, Math.min(...enabled.map((l) => l.dte)));
+  }, [activeLegs]);
+
+  // Continuous 1-minute resolution days forward (no artificial RTH jump distortion)
+  const effectiveDaysForward = useMemo(() => {
+    const rawDays = minutesForward / 1440.0;
+    return Math.min(frontDte, Math.max(0.0, rawDays));
+  }, [minutesForward, frontDte]);
+
+  const evalParams: EvalParams = useMemo(
+    () => ({
+      spot,
+      curve: forwardCurve,
+      daysForward: effectiveDaysForward,
+      tradingHoursOnly,
+      globalIvOffsetPct,
+      spotVolBeta,
+      termTiltPct,
+      useRealisticSlippage,
+    }),
+    [
+      spot,
+      forwardCurve,
+      effectiveDaysForward,
+      tradingHoursOnly,
+      globalIvOffsetPct,
+      spotVolBeta,
+      termTiltPct,
+      useRealisticSlippage,
+    ]
+  );
+
+  // Zero-lag client-side vectorized Black-76 evaluation (< 2ms per frame at 60 FPS)
+  const bundle = useMemo(
+    () =>
+      computeFullPayoffBundle(
+        activeLegs,
+        evalParams,
+        zoomMinPrice ?? undefined,
+        zoomMaxPrice ?? undefined,
+        181
+      ),
+    [activeLegs, evalParams, zoomMinPrice, zoomMaxPrice]
+  );
+
+  const exportScannerCsv = () => {
+    if (candidates.length === 0) return;
+    const headers = [
+      'Rank',
+      'Symbol',
+      'Spot',
+      'Name',
+      'Family',
+      'Audit',
+      'Capital_BPR',
+      'Net_Debit',
+      'Win_Pct',
+      'Real_EV',
+      'ROC_EV_Pct',
+      'Max_Profit',
+      'Buffer_Pct',
+      'Lower_Trigger',
+      'Upper_Trigger',
+      'Net_Delta',
+      'Net_Theta',
+      'Net_WVega',
+      'Legs',
+    ];
+    const esc = (v: unknown) => {
+      const s = v === null || v === undefined ? '' : String(v);
+      return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+    const rows = candidates.map((c, idx) =>
+      [
+        idx + 1,
+        symbol,
+        spot,
+        c.name,
+        c.family,
+        `${c.audit.pass_count}/6 ${c.audit.overall}`,
+        c.capital,
+        c.net_debit,
+        c.pop,
+        c.ev,
+        c.roc_ev,
+        c.max_profit,
+        c.buffer_pct,
+        c.lower_trigger ?? '',
+        c.upper_trigger ?? '',
+        c.net_delta,
+        c.net_theta,
+        c.net_wvega,
+        c.legs
+          .map((l) => `${l.qty > 0 ? '+' : ''}${l.qty} ${l.expiration} ${l.strike}${l.right}`)
+          .join(' | '),
+      ]
+        .map(esc)
+        .join(',')
+    );
+    const blob = new Blob([[headers.join(','), ...rows].join('\n')], {
+      type: 'text/csv;charset=utf-8',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${symbol.toLowerCase()}_structures_${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  return (
+    <div className="min-h-screen w-full flex flex-col bg-[#090d14] text-[#f8fafc]">
+      <TopCommandBar />
+
+      {/* Diagnostic Banner for Errors or Live-to-Synthetic Fallback */}
+      {(scanError || fallbackWarning) && (
+        <div
+          className={`px-3 py-1 text-[11px] flex items-center justify-between border-b shrink-0 ${
+            scanError
+              ? 'bg-rose-950/60 border-rose-800/60 text-rose-200'
+              : 'bg-amber-950/40 border-amber-800/50 text-amber-200'
+          }`}
+        >
+          <div className="flex items-center gap-1.5 truncate">
+            <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">{scanError || fallbackWarning}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setField('scanError', null);
+              setField('fallbackWarning', null);
+            }}
+            className="text-[10px] underline ml-3 cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {activeTab === 'paper' ? (
+        <PaperTradeDesk />
+      ) : (
+        <div className="flex-1 flex items-start">
+          {/* Left Collapsible Scanner Rail */}
+          <ScannerSidebar />
+
+          {/* Main Workstation Canvas */}
+          <main className="flex-1 flex flex-col min-w-0">
+            {/* Active Structure KPI Header & Action Strip */}
+            <div className="px-3 py-2 bg-[#101723] border-b border-[#1e293b] flex flex-wrap items-center justify-between gap-2 shrink-0 select-none">
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 min-w-0">
+                <h1 className="text-[13px] font-bold text-[#f8fafc] truncate max-w-[280px]">
+                  {activeName}
+                </h1>
+
+                <div className="flex flex-wrap items-center gap-x-3.5 gap-y-0.5 text-[11px] font-mono">
+                  <span>
+                    <span className="text-[#94a3b8] font-sans mr-1">Entry:</span>
+                    <span className="text-[#f8fafc] font-semibold">
+                      {bundle.netDebit >= 0
+                        ? `Dr $${bundle.netDebit.toFixed(0)}`
+                        : `Cr $${Math.abs(bundle.netDebit).toFixed(0)}`}
+                    </span>
+                  </span>
+
+                  <span>
+                    <span className="text-[#94a3b8] font-sans mr-1">BPR:</span>
+                    <span className="text-amber-300 font-semibold">
+                      ${bundle.capital.toFixed(0)}
+                    </span>
+                  </span>
+
+                  <span>
+                    <span className="text-[#94a3b8] font-sans mr-1">Win%:</span>
+                    <span
+                      className={`font-bold ${
+                        bundle.pop >= 68 ? 'text-emerald-400' : 'text-amber-300'
+                      }`}
+                    >
+                      {bundle.pop.toFixed(1)}%
+                    </span>
+                  </span>
+
+                  <span>
+                    <span className="text-[#94a3b8] font-sans mr-1">EV:</span>
+                    <span
+                      className={`font-bold ${
+                        bundle.ev >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                      }`}
+                    >
+                      {bundle.ev >= 0 ? '+' : '-'}${Math.abs(bundle.ev).toFixed(0)} (
+                      {bundle.rocEv >= 0 ? '+' : ''}
+                      {bundle.rocEv.toFixed(1)}%)
+                    </span>
+                  </span>
+
+                  <span>
+                    <span className="text-[#94a3b8] font-sans mr-1">MaxP:</span>
+                    <span className="text-emerald-400 font-semibold">
+                      +${Math.max(0, bundle.maxProfit).toFixed(0)}
+                    </span>
+                  </span>
+
+                  <span className="hidden xl:inline">
+                    <span className="text-[#94a3b8] font-sans mr-1">BE:</span>
+                    <span className="text-slate-200">
+                      {bundle.breakevens.length > 0
+                        ? bundle.breakevens.map((b) => `$${b.toFixed(1)}`).join(' / ')
+                        : '—'}
+                    </span>
+                  </span>
+
+                  <span className="hidden 2xl:inline">
+                    <span className="text-[#94a3b8] font-sans mr-1">Stops:</span>
+                    <span className="text-rose-300">
+                      {bundle.lowerTrigger ? `$${bundle.lowerTrigger.toFixed(1)}` : 'Safe'} /{' '}
+                      {bundle.upperTrigger ? `$${bundle.upperTrigger.toFixed(1)}` : 'Safe'}
+                    </span>
+                  </span>
+                </div>
+              </div>
+
+              {/* Primary CTA Buttons */}
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={refreshActiveMarks}
+                  title="Refresh live DXLink or synthetic quotes for active legs"
+                  className="h-7 px-2 rounded bg-[#090d14] hover:bg-[#172133] border border-[#1e293b] text-[11px] text-[#94a3b8] hover:text-[#f8fafc] flex items-center gap-1 cursor-pointer"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  <span className="hidden sm:inline">Marks</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={cloneActiveToCustom}
+                  className="h-7 px-2 rounded bg-[#090d14] hover:bg-[#172133] border border-[#1e293b] text-[11px] text-slate-300 flex items-center gap-1 cursor-pointer"
+                >
+                  <Copy className="w-3 h-3" />
+                  <span>Clone</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={candidates.length === 0}
+                  onClick={exportScannerCsv}
+                  className="h-7 px-2 rounded bg-[#090d14] hover:bg-[#172133] disabled:opacity-40 border border-[#1e293b] text-[11px] text-slate-300 flex items-center gap-1 cursor-pointer"
+                >
+                  <Download className="w-3 h-3" />
+                  <span>CSV</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={activeLegs.length === 0}
+                  onClick={() => setField('paperDrawerOpen', true)}
+                  className="h-7 px-3 rounded bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-slate-950 font-semibold text-[11px] flex items-center gap-1.5 cursor-pointer"
+                >
+                  <BookmarkPlus className="w-3.5 h-3.5" />
+                  <span>Paper Trade</span>
+                </button>
+              </div>
+            </div>
+
+            {/* 6-Gate Automated Truth Audit Strip */}
+            <TruthAuditBar audit={bundle.audit} />
+
+            {/* Hero 60 FPS Payoff & Greek Chart Canvas */}
+            <PayoffChartCanvas
+              bundle={bundle}
+              evalParams={evalParams}
+              legs={activeLegs}
+              frontDte={frontDte}
+            />
+
+            {/* Minute-by-Minute Time Scrubber & Volatility Surface Bar */}
+            <TimeAndVolControls frontDte={frontDte} />
+
+            {/* Bottom Tabular Leg Matrix & Per-Leg IV Dock */}
+            <LegBuilderDock evalParams={evalParams} />
+          </main>
+        </div>
+      )}
+
+      {paperDrawerOpen && (
+        <SavePaperPositionDrawer
+          bundle={bundle}
+          onClose={() => setField('paperDrawerOpen', false)}
+        />
+      )}
+    </div>
+  );
+};
+
+export default App;

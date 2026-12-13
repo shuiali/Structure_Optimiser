@@ -1,0 +1,9 @@
+[project]
+name = "option-architect"
+version = "2.0.0"
+description = "Pro Options Payoff Lab, Arbitrage-Free Multi-Expiration Optimizer & Paper Trader"
+requires-python = ">=3.10"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["backend/tests"]

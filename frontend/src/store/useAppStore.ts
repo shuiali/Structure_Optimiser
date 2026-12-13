@@ -1,0 +1,640 @@
+import { create } from 'zustand';
+import {
+  ActiveLeg,
+  ChainContract,
+  ForwardCurveData,
+  TruthAuditResult,
+  defaultSpotVolBeta,
+} from '../math/black76';
+
+export interface DiscoveredCandidate {
+  id: string;
+  name: string;
+  family: string;
+  num_exps: number;
+  expirations: string[];
+  legs: {
+    symbol: string;
+    expiration: string;
+    dte: number;
+    strike: number;
+    right: 'C' | 'P';
+    qty: number;
+    bid: number;
+    ask: number;
+    mid: number;
+    entry_price: number;
+    iv: number;
+    delta: number;
+    gamma: number;
+    theta: number;
+    vega: number;
+    weighted_vega: number;
+    oi: number;
+    volume: number;
+    forward: number;
+  }[];
+  capital: number;
+  net_debit: number;
+  pop: number;
+  ev: number;
+  roc_ev: number;
+  max_profit: number;
+  worst_grid: number;
+  pnl_atm: number;
+  pnl_dn1: number;
+  pnl_up1: number;
+  lower_be: number;
+  upper_be: number;
+  buffer_pct: number;
+  lower_trigger: number | null;
+  upper_trigger: number | null;
+  iv_shock_span: number;
+  net_delta: number;
+  net_gamma: number;
+  net_theta: number;
+  net_vega: number;
+  net_wvega: number;
+  score: number;
+  eval_days: number;
+  audit: TruthAuditResult;
+}
+
+export interface TermSummaryItem {
+  exp: string;
+  dte: number;
+  atm_iv: number;
+  forward: number;
+  div_amount: number;
+  cum_div: number;
+}
+
+export interface PaperLegRecord {
+  id: number;
+  position_id: number;
+  option_symbol: string;
+  expiration: string;
+  strike: number;
+  right: 'C' | 'P';
+  qty: number;
+  entry_price: number;
+  current_price: number;
+  entry_iv: number;
+  current_iv: number;
+  delta: number;
+  gamma: number;
+  theta: number;
+  vega: number;
+  dte: number;
+  status: 'OPEN' | 'CLOSED';
+  closed_price: number | null;
+}
+
+export interface PaperSnapshotRecord {
+  id: number;
+  position_id: number;
+  timestamp: string;
+  spot: number;
+  mark_pnl: number;
+  net_delta: number;
+  net_gamma: number;
+  net_theta: number;
+  net_vega: number;
+  net_wvega: number;
+}
+
+export interface PaperPositionRecord {
+  id: number;
+  name: string;
+  symbol: string;
+  family: string;
+  status: 'OPEN' | 'CLOSED';
+  opened_at: string;
+  closed_at: string | null;
+  entry_spot: number;
+  current_spot: number;
+  entry_debit: number;
+  capital_bpr: number;
+  realized_pnl: number;
+  unrealized_pnl: number;
+  total_pnl: number;
+  lower_trigger: number | null;
+  upper_trigger: number | null;
+  notes: string;
+  tags: string;
+  audit: TruthAuditResult;
+  legs: PaperLegRecord[];
+  snapshots: PaperSnapshotRecord[];
+  net_delta: number;
+  net_gamma: number;
+  net_theta: number;
+  net_vega: number;
+  net_wvega: number;
+}
+
+export interface PaperPortfolioSummary {
+  open_count: number;
+  closed_count: number;
+  total_capital_deployed: number;
+  total_unrealized_pnl: number;
+  total_realized_pnl: number;
+  win_rate_pct: number;
+  portfolio_net_delta: number;
+  portfolio_net_gamma: number;
+  portfolio_net_theta: number;
+  portfolio_net_vega: number;
+  portfolio_net_wvega: number;
+}
+
+export type ChartSubMode =
+  | 'pnl_dollar'
+  | 'pnl_roc'
+  | 'delta'
+  | 'gamma'
+  | 'theta'
+  | 'vega'
+  | 'wvega'
+  | 'heatmap';
+
+export interface AppState {
+  // Navigation & layout
+  activeTab: 'lab' | 'paper';
+  sidebarCollapsed: boolean;
+  paperDrawerOpen: boolean;
+
+  // Scanner parameters
+  symbol: string;
+  source: 'synthetic' | 'tastytrade';
+  termRegime: 'normal' | 'backwardation' | 'flat';
+  syntheticSpot: number;
+  dividendAmount: string; // empty string = auto realistic
+  clientSecret: string; // session-only memory, never persisted
+  refreshToken: string; // session-only memory, never persisted
+  hasEnvCredentials: boolean;
+  minDte: number;
+  maxDte: number;
+  holdDays: number;
+  maxCapital: number;
+  mode: 'all' | 'custom_3leg' | 'triple_exp' | 'flyagonal' | 'milp';
+
+  // Loaded market surface
+  isScanning: boolean;
+  scanError: string | null;
+  fallbackWarning: string | null;
+  sourceUsed: string;
+  spot: number;
+  timeAnchor: string | null;
+  contractsLoaded: number;
+  expirations: TermSummaryItem[];
+  forwardCurve: ForwardCurveData | null;
+  chain: ChainContract[];
+  candidates: DiscoveredCandidate[];
+  selectedCandidateId: string | null;
+
+  // Active Payoff Lab Structure & 60 FPS Interactive Controls
+  activeName: string;
+  activeFamily: string;
+  activeLegs: ActiveLeg[];
+  minutesForward: number; // 1-minute resolution from 0 to frontDte * 1440
+  isPlayingTimeLapse: boolean;
+  tradingHoursOnly: boolean;
+  globalIvOffsetPct: number; // -15 to +15
+  spotVolBeta: number; // -2.5 to +0.5
+  betaUserOverridden: boolean;
+  termTiltPct: number; // -10 to +10
+  useRealisticSlippage: boolean;
+
+  // Chart visibility & mode
+  chartMode: ChartSubMode;
+  showT0Curve: boolean;
+  showExpiryCurve: boolean;
+  showConstIvGhost: boolean;
+  zoomMinPrice: number | null;
+  zoomMaxPrice: number | null;
+
+  // Paper trading state
+  paperSummary: PaperPortfolioSummary;
+  paperPositions: PaperPositionRecord[];
+  isPaperLoading: boolean;
+
+  // Actions
+  setField: <K extends keyof AppState>(key: K, val: AppState[K]) => void;
+  runScan: () => Promise<void>;
+  selectCandidate: (id: string) => void;
+  cloneActiveToCustom: () => void;
+  updateLeg: (uid: string, patch: Partial<ActiveLeg>) => void;
+  changeLegContract: (uid: string, expiration: string, strike: number, right: 'C' | 'P') => void;
+  addCustomLeg: () => void;
+  removeLeg: (uid: string) => void;
+  resetAllLegIvs: () => void;
+  refreshActiveMarks: () => Promise<void>;
+  fetchPaperPortfolio: () => Promise<void>;
+  loadPaperPositionIntoLab: (pos: PaperPositionRecord) => void;
+}
+
+let legCounter = 1;
+function makeUid(): string {
+  legCounter += 1;
+  return `leg_${Date.now()}_${legCounter}`;
+}
+
+export const useAppStore = create<AppState>((set, get) => ({
+  activeTab: 'lab',
+  sidebarCollapsed: false,
+  paperDrawerOpen: false,
+
+  symbol: 'SPY',
+  source: 'synthetic',
+  termRegime: 'normal',
+  syntheticSpot: 704,
+  dividendAmount: '',
+  clientSecret: '',
+  refreshToken: '',
+  hasEnvCredentials: false,
+  minDte: 0,
+  maxDte: 45,
+  holdDays: 3,
+  maxCapital: 0,
+  mode: 'all',
+
+  isScanning: false,
+  scanError: null,
+  fallbackWarning: null,
+  sourceUsed: 'synthetic',
+  spot: 704,
+  timeAnchor: null,
+  contractsLoaded: 0,
+  expirations: [],
+  forwardCurve: null,
+  chain: [],
+  candidates: [],
+  selectedCandidateId: null,
+
+  activeName: 'No Structure Loaded',
+  activeFamily: 'custom',
+  activeLegs: [],
+  minutesForward: 3 * 1440,
+  isPlayingTimeLapse: false,
+  tradingHoursOnly: false,
+  globalIvOffsetPct: 0.0,
+  spotVolBeta: -1.0,
+  betaUserOverridden: false,
+  termTiltPct: 0.0,
+  useRealisticSlippage: true,
+
+  chartMode: 'pnl_dollar',
+  showT0Curve: true,
+  showExpiryCurve: true,
+  showConstIvGhost: false,
+  zoomMinPrice: null,
+  zoomMaxPrice: null,
+
+  paperSummary: {
+    open_count: 0,
+    closed_count: 0,
+    total_capital_deployed: 0,
+    total_unrealized_pnl: 0,
+    total_realized_pnl: 0,
+    win_rate_pct: 0,
+    portfolio_net_delta: 0,
+    portfolio_net_gamma: 0,
+    portfolio_net_theta: 0,
+    portfolio_net_vega: 0,
+    portfolio_net_wvega: 0,
+  },
+  paperPositions: [],
+  isPaperLoading: false,
+
+  setField: (key, val) => set({ [key]: val } as Partial<AppState>),
+
+  runScan: async () => {
+    const s = get();
+    set({ isScanning: true, scanError: null, isPlayingTimeLapse: false });
+    try {
+      const divParsed =
+        s.dividendAmount.trim() !== '' && !Number.isNaN(Number(s.dividendAmount))
+          ? Number(s.dividendAmount)
+          : null;
+
+      const resp = await fetch('/api/scan', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          symbol: s.symbol.trim().toUpperCase() || 'SPY',
+          source: s.source,
+          term_regime: s.termRegime,
+          synthetic_spot: s.source === 'synthetic' ? s.syntheticSpot : 0,
+          dividend_amount: divParsed,
+          client_secret: s.clientSecret,
+          refresh_token: s.refreshToken,
+          min_dte: s.minDte,
+          max_dte: s.maxDte,
+          hold_days: s.holdDays,
+          max_capital: s.maxCapital,
+          spot_vol_beta: s.betaUserOverridden ? s.spotVolBeta : null,
+          mode: s.mode,
+          balance_wvega: true,
+          allow_fallback: true,
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        throw new Error(data.detail || 'Surface scan failed');
+      }
+
+      set({
+        symbol: data.symbol,
+        spot: data.spot,
+        timeAnchor: data.time_anchor || null,
+        spotVolBeta:
+          s.betaUserOverridden
+            ? s.spotVolBeta
+            : (data.spot_vol_beta ?? defaultSpotVolBeta(data.symbol)),
+        sourceUsed: data.source_used,
+        fallbackWarning: data.fallback_warning || null,
+        contractsLoaded: data.contracts_loaded,
+        expirations: data.expirations || [],
+        forwardCurve: data.forward_curve || null,
+        chain: data.chain || [],
+        candidates: data.candidates || [],
+        zoomMinPrice: null,
+        zoomMaxPrice: null,
+      });
+
+      if (data.candidates && data.candidates.length > 0) {
+        get().selectCandidate(data.candidates[0].id);
+      }
+    } catch (err) {
+      set({ scanError: err instanceof Error ? err.message : String(err) });
+    } finally {
+      set({ isScanning: false });
+    }
+  },
+
+  selectCandidate: (id: string) => {
+    const s = get();
+    const cand = s.candidates.find((c) => c.id === id);
+    if (!cand) return;
+
+    const mappedLegs: ActiveLeg[] = cand.legs.map((l) => ({
+      uid: makeUid(),
+      enabled: true,
+      symbol: l.symbol,
+      expiration: l.expiration,
+      dte: l.dte,
+      strike: l.strike,
+      right: l.right,
+      qty: l.qty,
+      bid: l.bid,
+      ask: l.ask,
+      mid: l.mid,
+      entryPrice: l.entry_price ?? l.mid,
+      baseIvPct: Number(l.iv.toFixed(2)),
+      currentIvPct: Number(l.iv.toFixed(2)),
+      ivLocked: false,
+      oi: l.oi ?? 500,
+      volume: l.volume ?? 150,
+    }));
+
+    const frontDte = Math.min(...mappedLegs.map((l) => l.dte));
+    const defaultMin = Math.round(Math.min(cand.eval_days, frontDte) * 1440);
+
+    set({
+      selectedCandidateId: id,
+      activeName: cand.name,
+      activeFamily: cand.family,
+      activeLegs: mappedLegs,
+      minutesForward: defaultMin,
+      globalIvOffsetPct: 0.0,
+      termTiltPct: 0.0,
+      isPlayingTimeLapse: false,
+      zoomMinPrice: null,
+      zoomMaxPrice: null,
+    });
+  },
+
+  cloneActiveToCustom: () => {
+    const s = get();
+    set({
+      selectedCandidateId: null,
+      activeFamily: 'custom',
+      activeName: s.activeName.endsWith(' (Custom)') ? s.activeName : `${s.activeName} (Custom)`,
+    });
+  },
+
+  updateLeg: (uid, patch) => {
+    set((state) => ({
+      activeLegs: state.activeLegs.map((l) => (l.uid === uid ? { ...l, ...patch } : l)),
+    }));
+  },
+
+  changeLegContract: (uid, expiration, strike, right) => {
+    const s = get();
+    const current = s.activeLegs.find((l) => l.uid === uid);
+    if (!current) return;
+
+    // Match exact contract in loaded chain, or nearest strike in that expiration & right
+    const pool = s.chain.filter((c) => c.expiration === expiration && c.right === right);
+    if (pool.length === 0) return;
+
+    const match = pool.reduce((best, c) =>
+      Math.abs(c.strike - strike) < Math.abs(best.strike - strike) ? c : best
+    );
+
+    const halfSp = Math.max(0, (match.ask - match.bid) * 0.5);
+    const fill = Number(
+      (match.mid + (current.qty > 0 ? 0.3 * halfSp : -0.3 * halfSp)).toFixed(2)
+    );
+    const ivPct = Number(((match.iv > 2.5 ? match.iv : match.iv * 100)).toFixed(2));
+
+    set((state) => {
+      const nextLegs = state.activeLegs.map((l) =>
+        l.uid === uid
+          ? {
+              ...l,
+              symbol: match.symbol,
+              expiration: match.expiration,
+              dte: match.dte,
+              strike: match.strike,
+              right: match.right,
+              bid: match.bid,
+              ask: match.ask,
+              mid: match.mid,
+              entryPrice: fill,
+              baseIvPct: ivPct,
+              currentIvPct: ivPct,
+              oi: match.oi,
+              volume: match.volume,
+            }
+          : l
+      );
+      const frontDte = Math.min(...nextLegs.map((nl) => nl.dte));
+      return {
+        activeLegs: nextLegs,
+        minutesForward: Math.min(state.minutesForward, Math.round(frontDte * 1440)),
+      };
+    });
+  },
+
+  addCustomLeg: () => {
+    const s = get();
+    if (s.chain.length === 0) return;
+    const defaultExp = s.expirations[Math.min(1, s.expirations.length - 1)]?.exp ?? s.chain[0].expiration;
+    const pool = s.chain.filter((c) => c.expiration === defaultExp && c.right === 'C');
+    const pick =
+      pool.length > 0
+        ? pool.reduce((best, c) => (Math.abs(c.strike - s.spot) < Math.abs(best.strike - s.spot) ? c : best))
+        : s.chain[0];
+
+    const ivPct = Number(((pick.iv > 2.5 ? pick.iv : pick.iv * 100)).toFixed(2));
+    const halfSp = Math.max(0, (pick.ask - pick.bid) * 0.5);
+
+    const newLeg: ActiveLeg = {
+      uid: makeUid(),
+      enabled: true,
+      symbol: pick.symbol,
+      expiration: pick.expiration,
+      dte: pick.dte,
+      strike: pick.strike,
+      right: pick.right,
+      qty: 1,
+      bid: pick.bid,
+      ask: pick.ask,
+      mid: pick.mid,
+      entryPrice: Number((pick.mid + 0.3 * halfSp).toFixed(2)),
+      baseIvPct: ivPct,
+      currentIvPct: ivPct,
+      ivLocked: false,
+      oi: pick.oi,
+      volume: pick.volume,
+    };
+
+    set((state) => ({
+      selectedCandidateId: null,
+      activeFamily: 'custom',
+      activeName: state.activeLegs.length === 0 ? `${state.symbol} Custom Structure` : state.activeName,
+      activeLegs: [...state.activeLegs, newLeg],
+    }));
+  },
+
+  removeLeg: (uid) => {
+    set((state) => ({
+      activeLegs: state.activeLegs.filter((l) => l.uid !== uid),
+    }));
+  },
+
+  resetAllLegIvs: () => {
+    set((state) => ({
+      globalIvOffsetPct: 0.0,
+      termTiltPct: 0.0,
+      activeLegs: state.activeLegs.map((l) => ({
+        ...l,
+        currentIvPct: l.baseIvPct,
+        ivLocked: false,
+      })),
+    }));
+  },
+
+  refreshActiveMarks: async () => {
+    const s = get();
+    if (s.activeLegs.length === 0) return;
+    try {
+      const resp = await fetch('/api/marks/refresh', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          symbol: s.symbol,
+          spot: s.spot,
+          prefer_live: s.source === 'tastytrade',
+          client_secret: s.clientSecret,
+          refresh_token: s.refreshToken,
+          legs: s.activeLegs.map((l) => ({
+            option_symbol: l.symbol,
+            expiration: l.expiration,
+            strike: l.strike,
+            right: l.right,
+            current_iv: l.currentIvPct / 100.0,
+          })),
+        }),
+      });
+      if (!resp.ok) return;
+      const data = await resp.json();
+      set((state) => ({
+        spot: data.spot ?? state.spot,
+        activeLegs: state.activeLegs.map((l) => {
+          const m = data.marks?.[l.symbol];
+          if (!m) return l;
+          const ivPct = Number(((m.iv > 2.5 ? m.iv : m.iv * 100)).toFixed(2));
+          return {
+            ...l,
+            bid: m.bid ?? l.bid,
+            ask: m.ask ?? l.ask,
+            mid: m.mid ?? l.mid,
+            baseIvPct: ivPct,
+            currentIvPct: l.ivLocked ? l.currentIvPct : ivPct,
+          };
+        }),
+      }));
+    } catch {
+      // ignore transient network errors
+    }
+  },
+
+  fetchPaperPortfolio: async () => {
+    set({ isPaperLoading: true });
+    try {
+      const resp = await fetch('/api/paper/positions');
+      if (!resp.ok) return;
+      const data = await resp.json();
+      set({
+        paperSummary: data.summary,
+        paperPositions: data.positions,
+      });
+    } finally {
+      set({ isPaperLoading: false });
+    }
+  },
+
+  loadPaperPositionIntoLab: (pos) => {
+    const openLegs = pos.legs.filter((l) => l.status === 'OPEN');
+    const sourceLegs = openLegs.length > 0 ? openLegs : pos.legs;
+
+    const mapped: ActiveLeg[] = sourceLegs.map((l) => {
+      const ivPct = Number(((l.current_iv > 2.5 ? l.current_iv : l.current_iv * 100)).toFixed(2));
+      return {
+        uid: makeUid(),
+        enabled: true,
+        symbol: l.option_symbol,
+        expiration: l.expiration,
+        dte: Math.max(l.dte, 0.25),
+        strike: l.strike,
+        right: l.right,
+        qty: l.qty,
+        bid: Number(Math.max(0.01, l.current_price * 0.98).toFixed(2)),
+        ask: Number((l.current_price * 1.02).toFixed(2)),
+        mid: l.current_price,
+        entryPrice: l.entry_price,
+        baseIvPct: ivPct,
+        currentIvPct: ivPct,
+        ivLocked: false,
+        oi: 500,
+        volume: 150,
+      };
+    });
+
+    set({
+      activeTab: 'lab',
+      selectedCandidateId: null,
+      symbol: pos.symbol,
+      spot: pos.current_spot,
+      activeName: `${pos.name} (Paper #${pos.id})`,
+      activeFamily: pos.family,
+      activeLegs: mapped,
+      minutesForward: 0,
+      globalIvOffsetPct: 0,
+      termTiltPct: 0,
+      zoomMinPrice: null,
+      zoomMaxPrice: null,
+    });
+  },
+}));
