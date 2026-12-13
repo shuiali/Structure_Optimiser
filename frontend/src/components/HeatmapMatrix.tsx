@@ -22,19 +22,31 @@ export const HeatmapMatrix: React.FC<Props> = ({
     const spot = evalParams.spot;
     const cols = 10;
     const rows = 15;
-    const halfSpan = Math.max(spot * 0.055, sd1Move * 2.2);
+    const enabled = legs.filter((l) => l.enabled && l.qty !== 0);
+    const frontExp = enabled.length
+      ? enabled.reduce((best, l) => (l.dte < best.dte ? l : best)).expiration
+      : null;
+    const curveIv = frontExp ? evalParams.curve?.expirations?.[frontExp]?.atm_iv : undefined;
+    const sigmaRef = Math.min(0.75, Math.max(0.08, curveIv && curveIv > 1e-6 ? curveIv : 0.2));
+    const sd1Front = Math.max(
+      sd1Move,
+      spot * sigmaRef * Math.sqrt(Math.max(frontDte, 0.25) / 365.0)
+    );
+    const halfSpan = Math.max(spot * 0.055, sd1Front * 2.2);
 
-    const timeSteps: { days: number; label: string }[] = [];
-    const now = new Date();
+    const anchorParsed = evalParams.timeAnchorIso ? Date.parse(evalParams.timeAnchorIso) : NaN;
+    const baseMs = Number.isFinite(anchorParsed) ? anchorParsed : Date.now();
+    const timeSteps: { days: number; label: string; isExpiry: boolean }[] = [];
     for (let c = 0; c < cols; c++) {
       const frac = c / (cols - 1);
       const d = frac * frontDte;
-      const dt = new Date(now.getTime() + d * 86_400_000);
+      const dt = new Date(baseMs + d * 86_400_000);
       const md = dt.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
       const hm = dt.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false });
       timeSteps.push({
         days: d,
         label: c === 0 ? 'Now' : c === cols - 1 ? `Exp (${frontDte.toFixed(1)}d)` : `${md} ${hm}`,
+        isExpiry: c === cols - 1,
       });
     }
 
@@ -48,7 +60,8 @@ export const HeatmapMatrix: React.FC<Props> = ({
       const pctMove = ((p - spot) / spot) * 100.0;
       const cells: { pnl: number; roc: number }[] = [];
       for (const ts of timeSteps) {
-        const pt = evaluatePositionAtPoint(legs, p, ts.days, evalParams);
+        const overrideBeta = ts.isExpiry && !evalParams.applyBetaAtExpiry ? 0.0 : undefined;
+        const pt = evaluatePositionAtPoint(legs, p, ts.days, evalParams, overrideBeta);
         const roc = (pt.pnl / Math.max(capital, 50.0)) * 100.0;
         if (Math.abs(pt.pnl) > maxAbsPnl) maxAbsPnl = Math.abs(pt.pnl);
         cells.push({ pnl: pt.pnl, roc });
@@ -59,11 +72,14 @@ export const HeatmapMatrix: React.FC<Props> = ({
     return { timeSteps, priceRows, maxAbsPnl };
   }, [legs, evalParams, frontDte, capital, sd1Move]);
 
+  const effectiveBeta = evalParams.pricingMode === 'optionstrat' ? 0.0 : evalParams.spotVolBeta;
+
   return (
-    <div className="flex-1 overflow-auto p-2.5 bg-[#090d14]">
+    <div className="flex-1 min-h-0 overflow-auto p-2.5 bg-[#090d14]">
       <div className="flex items-center justify-between mb-2">
         <span className="text-[11px] text-[#94a3b8]">
-          Date × Underlying Price Matrix (Implied-Forward Black-76, β = {evalParams.spotVolBeta.toFixed(1)})
+          Date × Underlying Price Matrix (Implied-Forward Black-76, β = {effectiveBeta.toFixed(2)}
+          {evalParams.pricingMode === 'optionstrat' ? ', OptionStrat' : ''})
         </span>
         <div className="flex items-center gap-1 bg-[#101723] border border-[#1e293b] rounded p-0.5 text-[10px]">
           <button

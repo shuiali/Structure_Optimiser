@@ -1786,6 +1786,97 @@ def test_phase3_scan_api_coverage_stats_and_rejection_reasons():
         assert c["pnl_atm"] > 0.0
 
 
+def test_honest_ev_no_beta_mirage_and_exact_sidebar_lab_parity():
+    """
+    Regression test for math parity & honest expectancy fixes:
+      1. On an arbitrage-free flat chain at RV/IV = 1.00 with spot_vol_beta = -1.0,
+         physical_ev and fair_ev_rn must NOT fabricate large positive EV from beta-vanna.
+      2. On symmetric OTM Double Diagonals (equidistant strikes from spot), Python and TS
+         resolve the exact same front-exp ATM sigma_ref, agree on fair_ev_rn, physical_ev,
+         pnl_atm, and audit.overall within $0.05, and agree under tradingHoursOnly=True.
+      3. Beam search never mislabels a 3-expiration structure as 'Double Diagonal'.
+    """
+    spot, curve, contracts = generate_synthetic_chain(
+        symbol="SPY", spot=704.0, min_dte=1.0, max_dte=45.0, term_regime="flat", dividend_amount=0.0
+    )
+    by_exp = group_by_exp(contracts)
+    cands, _ = run_discovery_scan(
+        by_exp=by_exp,
+        spot=spot,
+        curve=curve,
+        hold_days=3.0,
+        beta=-1.0,
+        max_cap=0.0,
+        mode="all",
+        rv_iv_ratio=1.0,
+    )
+    assert len(cands) > 0
+
+    for c in cands:
+        assert c["fair_ev_rn"] <= 1.50, f"Unrealistic positive fair_ev_rn={c['fair_ev_rn']} on {c['name']}"
+        assert c["physical_ev"] <= 1.50, (
+            f"Fake beta-vanna EV mirage physical_ev={c['physical_ev']} at RV/IV=1.00 on {c['name']}"
+        )
+        if c["num_exps"] >= 3:
+            assert "Double Diagonal" not in c["name"], f"3-exp structure mislabeled: {c['name']}"
+
+    # Verify exact Sidebar (Python) -> Payoff Lab (TS) parity including equidistant OTM legs & tradingHoursOnly
+    root_dir = Path(__file__).resolve().parent.parent.parent
+    ts_module_url = (root_dir / "frontend" / "src" / "math" / "black76.ts").as_uri()
+    sample = [{k: v for k, v in c.items() if k != "_raw_legs"} for c in cands[:4]]
+    payload = json.dumps({"spot": round(spot, 2), "curve": curve.to_dict(), "cands": sample})
+    node_script = f"""
+import {{ computeFullPayoffBundle }} from {json.dumps(ts_module_url)};
+const data = {payload};
+const out = data.cands.map((cand) => {{
+  const legs = cand.legs.map((l, i) => ({{
+    uid: 'l_' + i, enabled: true, symbol: l.symbol, expiration: l.expiration,
+    dte: l.dte, strike: l.strike, right: l.right, qty: l.qty,
+    bid: l.bid, ask: l.ask, mid: l.mid, entryPrice: l.entry_price ?? l.mid,
+    baseIvPct: Number(l.iv.toFixed(4)), currentIvPct: Number(l.iv.toFixed(4)),
+    ivLocked: false, oi: l.oi, volume: l.volume,
+    one_sided: l.one_sided ?? false, quote_flags: l.quote_flags ?? []
+  }}));
+  const frontDte = Math.min(...legs.map((l) => l.dte));
+  const daysFwd = Math.min(frontDte, cand.eval_days);
+  const params = {{
+    spot: data.spot, curve: data.curve, daysForward: daysFwd,
+    tradingHoursOnly: false, globalIvOffsetPct: 0, spotVolBeta: -1.0,
+    termTiltPct: 0, useRealisticSlippage: true, pricingMode: 'realistic',
+    applyBetaAtExpiry: false, rvIvRatio: 1.0, robustPolicy: 'iv_robust', symbol: 'SPY'
+  }};
+  const b = computeFullPayoffBundle(legs, params);
+  const bTh = computeFullPayoffBundle(legs, {{
+    ...params, tradingHoursOnly: true, timeAnchorIso: '2026-12-14T10:00:00-05:00'
+  }});
+  return {{
+    name: cand.name,
+    pyEv: cand.physical_ev, tsEv: b.physicalEv,
+    pyRn: cand.fair_ev_rn, tsRn: b.fairEvRn,
+    pyAtm: cand.pnl_atm, tsAtm: b.spotGreeks.pnl,
+    pyAudit: cand.audit.overall, tsAudit: b.audit.overall,
+    thMismatch: Math.abs(bTh.spotGreeks.pnl - bTh.scenarios[0].atm_pnl),
+  }};
+}});
+console.log(JSON.stringify(out));
+"""
+    proc = subprocess.run(
+        ["node", "--input-type=module", "-e", node_script],
+        cwd=str(root_dir),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    rows = json.loads(proc.stdout.strip())
+    for r in rows:
+        assert abs(r["pyEv"] - r["tsEv"]) < 0.05, f"EV mismatch on {r['name']}: {r}"
+        assert abs(r["pyRn"] - r["tsRn"]) < 0.05, f"RN EV mismatch on {r['name']}: {r}"
+        assert abs(r["pyAtm"] - r["tsAtm"]) < 0.05, f"ATM P&L mismatch on {r['name']}: {r}"
+        assert r["pyAudit"] == r["tsAudit"], f"Audit mismatch on {r['name']}: {r}"
+        assert r["thMismatch"] <= 0.01, f"tradingHoursOnly fast-eval mismatch on {r['name']}: {r['thMismatch']}"
+
+
+
 
 
 

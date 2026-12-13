@@ -1,10 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Eye, Maximize2, RotateCcw } from 'lucide-react';
+import { Eye, Focus, Maximize2, RotateCcw } from 'lucide-react';
 import {
   ActiveLeg,
   CurveBundle,
   EvalParams,
-  PointGreeks,
   evaluateOptionStratReference,
   evaluatePositionAtPoint,
   normPdf,
@@ -50,16 +49,13 @@ export const PayoffChartCanvas: React.FC<Props> = ({
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const [dims, setDims] = useState<{ w: number; h: number }>({ w: 900, h: 400 });
+  const [dims, setDims] = useState<{ w: number; h: number }>({ w: 900, h: 420 });
   const [yZoomMult, setYZoomMult] = useState<number>(1.0);
-  const [hoverInfo, setHoverInfo] = useState<{
+  const [yFocusCore, setYFocusCore] = useState<boolean>(false);
+  const [hoverCursor, setHoverCursor] = useState<{
+    price: number;
     xPx: number;
     yPx: number;
-    price: number;
-    t0Pnl: number;
-    expPnl: number;
-    ghostPnl: number;
-    point: PointGreeks;
   } | null>(null);
 
   const dragRef = useRef<{ active: boolean; startX: number; startMin: number; startMax: number }>({
@@ -69,21 +65,47 @@ export const PayoffChartCanvas: React.FC<Props> = ({
     startMax: 0,
   });
 
-  // Track responsive container size via ResizeObserver
+  const activeLegs = useMemo(
+    () => legs.filter((l) => l.enabled && l.qty !== 0),
+    [legs]
+  );
+
+  // Re-attach ResizeObserver whenever switching back from Heatmap Matrix to Canvas
   useEffect(() => {
+    if (chartMode === 'heatmap') return;
     const el = containerRef.current;
     if (!el) return;
+
+    const measure = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 40 && rect.height > 40) {
+        setDims((prev) => {
+          const nw = Math.floor(rect.width);
+          const nh = Math.floor(rect.height);
+          return prev.w === nw && prev.h === nh ? prev : { w: nw, h: nh };
+        });
+      }
+    };
+
+    measure();
     const ro = new ResizeObserver((entries) => {
       for (const entry of entries) {
         const cr = entry.contentRect;
         if (cr.width > 40 && cr.height > 40) {
-          setDims({ w: Math.floor(cr.width), h: Math.floor(cr.height) });
+          const nw = Math.floor(cr.width);
+          const nh = Math.floor(cr.height);
+          setDims((prev) => (prev.w === nw && prev.h === nh ? prev : { w: nw, h: nh }));
         }
       }
     });
     ro.observe(el);
     return () => ro.disconnect();
-  }, []);
+  }, [chartMode]);
+
+  // Clear hover when switching away from canvas
+  useEffect(() => {
+    if (chartMode === 'heatmap') setHoverCursor(null);
+  }, [chartMode]);
 
   const activeSeries = useMemo(() => {
     switch (chartMode) {
@@ -104,6 +126,74 @@ export const PayoffChartCanvas: React.FC<Props> = ({
     }
   }, [bundle, chartMode]);
 
+  const isExpiryBetaZero =
+    pricingMode === 'realistic' && !applyBetaAtExpiry && Math.abs(evalParams.spotVolBeta) > 0.01;
+  const expiryLabel = isExpiryBetaZero ? 'Front Exp (β=0)' : 'Front Exp';
+
+  // Live-derived hover evaluation so scrubbing time/IV/mode keeps crosshair locked onto curve
+  const hoverInfo = useMemo(() => {
+    if (!hoverCursor || activeLegs.length === 0) return null;
+    const clampedDays = Math.min(Math.max(evalParams.daysForward, 0), frontDte);
+    const pt = evaluatePositionAtPoint(activeLegs, hoverCursor.price, clampedDays, evalParams);
+    pt.pnlPct = (pt.pnl / Math.max(bundle.capital, 50.0)) * 100.0;
+    const t0 = evaluatePositionAtPoint(activeLegs, hoverCursor.price, 0.0, evalParams);
+    const exp = evaluatePositionAtPoint(
+      activeLegs,
+      hoverCursor.price,
+      frontDte,
+      evalParams,
+      evalParams.applyBetaAtExpiry ? undefined : 0.0
+    );
+    const ghost = evaluateOptionStratReference(activeLegs, hoverCursor.price, clampedDays, evalParams);
+    return {
+      xPx: hoverCursor.xPx,
+      yPx: hoverCursor.yPx,
+      price: hoverCursor.price,
+      t0Pnl: t0.pnl,
+      expPnl: exp.pnl,
+      ghostPnl: ghost.pnl,
+      point: pt,
+    };
+  }, [hoverCursor, activeLegs, evalParams, frontDte, bundle.capital]);
+
+  // Native non-passive wheel listener so zooming never scrolls the page or logs passive warnings
+  const wheelHandlerRef = useRef<(e: WheelEvent) => void>(() => {});
+  wheelHandlerRef.current = (e: WheelEvent) => {
+    const canvas = canvasRef.current;
+    if (!canvas || bundle.prices.length < 2) return;
+    e.preventDefault();
+    const factor = e.deltaY > 0 ? 1.14 : 0.88;
+
+    // Shift+Wheel zooms Y axis around $0; normal wheel zooms X price axis around cursor
+    if (e.shiftKey) {
+      setYZoomMult((prev) => Math.min(4.0, Math.max(0.2, prev * factor)));
+      return;
+    }
+
+    const rect = canvas.getBoundingClientRect();
+    const padLeft = 66;
+    const padRight = 22;
+    const plotW = Math.max(10, rect.width - padLeft - padRight);
+    const relX = e.clientX - rect.left - padLeft;
+    const frac = Math.min(1, Math.max(0, relX / plotW));
+    const curMin = bundle.prices[0];
+    const curMax = bundle.prices[bundle.prices.length - 1];
+    const anchor = curMin + frac * (curMax - curMin);
+    const nextMin = Math.max(0.5, anchor - (anchor - curMin) * factor);
+    const nextMax = Math.max(nextMin + 1.0, anchor + (curMax - anchor) * factor);
+    setField('zoomMinPrice', nextMin);
+    setField('zoomMaxPrice', nextMax);
+  };
+
+  useEffect(() => {
+    if (chartMode === 'heatmap') return;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const listener = (e: WheelEvent) => wheelHandlerRef.current(e);
+    canvas.addEventListener('wheel', listener, { passive: false });
+    return () => canvas.removeEventListener('wheel', listener);
+  }, [chartMode]);
+
   // Draw 60 FPS HiDPI Canvas
   useEffect(() => {
     if (chartMode === 'heatmap') return;
@@ -123,7 +213,7 @@ export const PayoffChartCanvas: React.FC<Props> = ({
     }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    const pad = { top: 20, right: 20, bottom: 32, left: 64 };
+    const pad = { top: 24, right: 22, bottom: 34, left: 66 };
     const plotW = Math.max(10, W - pad.left - pad.right);
     const plotH = Math.max(10, H - pad.top - pad.bottom);
 
@@ -132,42 +222,82 @@ export const PayoffChartCanvas: React.FC<Props> = ({
     ctx.fillRect(0, 0, W, H);
 
     const prices = bundle.prices;
-    if (prices.length < 2) return;
+    if (prices.length < 2 || activeLegs.length === 0) {
+      ctx.fillStyle = '#64748b';
+      ctx.font = '500 12px "IBM Plex Sans", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(
+        'Select a discovered structure on the left or click "+ Add Leg" below to visualize its payoff.',
+        W / 2,
+        H / 2
+      );
+      return;
+    }
 
     const minX = prices[0];
     const maxX = prices[prices.length - 1];
     const cap = Math.max(bundle.capital, 50);
+    const spot = evalParams.spot;
+    const sd1 = Math.max(bundle.sd1Move, spot * 0.005);
+    const isPnlMode = chartMode === 'pnl_dollar' || chartMode === 'pnl_roc';
 
-    // Determine Y domain across visible series
+    // Determine Y domain across VISIBLE series (optionally focused on +-2.5 SD core tent)
     let minY = Infinity;
     let maxY = -Infinity;
-    const pushRange = (arr: number[], scale: number = 1) => {
+    const coreLo = Math.max(minX, spot - Math.max(2.5 * sd1, spot * 0.03));
+    const coreHi = Math.min(maxX, spot + Math.max(2.5 * sd1, spot * 0.03));
+
+    const pushRange = (arr: number[], scale: number = 1, coreOnly: boolean = false) => {
       for (let i = 0; i < arr.length; i++) {
+        if (coreOnly && (prices[i] < coreLo || prices[i] > coreHi)) continue;
         const v = arr[i] * scale;
+        if (!Number.isFinite(v)) continue;
         if (v < minY) minY = v;
         if (v > maxY) maxY = v;
       }
     };
 
-    pushRange(activeSeries.y);
-    if (chartMode === 'pnl_dollar' || chartMode === 'pnl_roc') {
+    const useCore = isPnlMode && yFocusCore && coreHi > coreLo + 0.5;
+    pushRange(activeSeries.y, 1.0, useCore);
+    if (isPnlMode) {
       const s = chartMode === 'pnl_roc' ? 100.0 / cap : 1.0;
-      // Always lock Y-axis bounds across T+0 and Front Expiry so scrubbing/morphing never shifts the Y-scale
-      pushRange(bundle.t0Pnl, s);
-      pushRange(bundle.expiryPnl, s);
-      if (showConstIvGhost) pushRange(bundle.constIvGhostPnl, s);
+      if (showT0Curve) pushRange(bundle.t0Pnl, s, useCore);
+      if (showExpiryCurve) pushRange(bundle.expiryPnl, s, useCore);
+      if (showConstIvGhost) pushRange(bundle.constIvGhostPnl, s, useCore);
+    }
+
+    if (!Number.isFinite(minY) || !Number.isFinite(maxY)) {
+      minY = -100;
+      maxY = 100;
     }
 
     minY = Math.min(minY, 0);
     maxY = Math.max(maxY, 0);
-    const rawSpan = Math.max(maxY - minY, chartMode === 'gamma' ? 0.05 : 10);
-    const midY = 0.5 * (maxY + minY);
-    const halfSpan = 0.58 * rawSpan * yZoomMult;
-    const yLo = midY - halfSpan;
-    const yHi = midY + halfSpan;
+    const minPad = chartMode === 'gamma' ? 0.02 : isPnlMode ? 12 : 2;
+    const rawSpan = Math.max(maxY - minY, minPad);
+
+    // Zero-anchored Y-zoom: zooming IN with Shift+Wheel preserves $0 visibility and focuses the tent
+    let yLo: number;
+    let yHi: number;
+    if (isPnlMode && maxY > 0 && minY < 0) {
+      const topRoom = Math.max(maxY, rawSpan * 0.12) * 1.18 * yZoomMult;
+      const botRoom = Math.max(-minY, rawSpan * 0.12) * 1.14 * yZoomMult;
+      yHi = topRoom;
+      yLo = -botRoom;
+    } else {
+      const midY = 0.5 * (maxY + minY);
+      const halfSpan = 0.58 * rawSpan * yZoomMult;
+      yLo = midY - halfSpan;
+      yHi = midY + halfSpan;
+    }
 
     const xToPx = (x: number) => pad.left + ((x - minX) / Math.max(maxX - minX, 1e-6)) * plotW;
     const yToPx = (y: number) => pad.top + (1 - (y - yLo) / Math.max(yHi - yLo, 1e-6)) * plotH;
+
+    const zeroYRaw = yToPx(0);
+    const zeroY = Math.max(pad.top, Math.min(pad.top + plotH, zeroYRaw));
+    const zeroInPlot = zeroYRaw >= pad.top && zeroYRaw <= pad.top + plotH;
 
     // Clip inner plot area for curves & shading
     ctx.save();
@@ -175,51 +305,68 @@ export const PayoffChartCanvas: React.FC<Props> = ({
     ctx.rect(pad.left, pad.top, plotW, plotH);
     ctx.clip();
 
-    // 1. Danger Exit Trigger Shaded Zones (left of lowerTrigger, right of upperTrigger)
-    if (bundle.lowerTrigger && bundle.lowerTrigger > minX) {
-      const tx = xToPx(bundle.lowerTrigger);
-      const grad = ctx.createLinearGradient(pad.left, 0, tx, 0);
-      grad.addColorStop(0, 'rgba(244, 63, 94, 0.14)');
-      grad.addColorStop(1, 'rgba(244, 63, 94, 0.03)');
-      ctx.fillStyle = grad;
-      ctx.fillRect(pad.left, pad.top, tx - pad.left, plotH);
+    // 1. Danger Exit Trigger Shaded Zones (only in P&L modes)
+    if (isPnlMode && bundle.lowerTrigger && bundle.lowerTrigger > minX) {
+      const tx = Math.min(pad.left + plotW, xToPx(bundle.lowerTrigger));
+      if (tx > pad.left) {
+        const grad = ctx.createLinearGradient(pad.left, 0, tx, 0);
+        grad.addColorStop(0, 'rgba(244, 63, 94, 0.14)');
+        grad.addColorStop(1, 'rgba(244, 63, 94, 0.03)');
+        ctx.fillStyle = grad;
+        ctx.fillRect(pad.left, pad.top, tx - pad.left, plotH);
 
-      ctx.strokeStyle = 'rgba(244, 63, 94, 0.45)';
-      ctx.setLineDash([3, 3]);
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(tx, pad.top);
-      ctx.lineTo(tx, pad.top + plotH);
-      ctx.stroke();
-      ctx.setLineDash([]);
+        ctx.strokeStyle = 'rgba(244, 63, 94, 0.45)';
+        ctx.setLineDash([3, 3]);
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(tx, pad.top);
+        ctx.lineTo(tx, pad.top + plotH);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        if (tx > pad.left + 32 && tx < pad.left + plotW - 32) {
+          ctx.font = '500 9px "JetBrains Mono", monospace';
+          ctx.fillStyle = 'rgba(251, 113, 133, 0.85)';
+          ctx.textAlign = 'right';
+          ctx.textBaseline = 'top';
+          ctx.fillText(`Stop $${bundle.lowerTrigger.toFixed(0)}`, tx - 4, pad.top + 26);
+        }
+      }
     }
-    if (bundle.upperTrigger && bundle.upperTrigger < maxX) {
-      const tx = xToPx(bundle.upperTrigger);
-      const grad = ctx.createLinearGradient(tx, 0, pad.left + plotW, 0);
-      grad.addColorStop(0, 'rgba(244, 63, 94, 0.03)');
-      grad.addColorStop(1, 'rgba(244, 63, 94, 0.14)');
-      ctx.fillStyle = grad;
-      ctx.fillRect(tx, pad.top, pad.left + plotW - tx, plotH);
+    if (isPnlMode && bundle.upperTrigger && bundle.upperTrigger < maxX) {
+      const tx = Math.max(pad.left, xToPx(bundle.upperTrigger));
+      if (tx < pad.left + plotW) {
+        const grad = ctx.createLinearGradient(tx, 0, pad.left + plotW, 0);
+        grad.addColorStop(0, 'rgba(244, 63, 94, 0.03)');
+        grad.addColorStop(1, 'rgba(244, 63, 94, 0.14)');
+        ctx.fillStyle = grad;
+        ctx.fillRect(tx, pad.top, pad.left + plotW - tx, plotH);
 
-      ctx.strokeStyle = 'rgba(244, 63, 94, 0.45)';
-      ctx.setLineDash([3, 3]);
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(tx, pad.top);
-      ctx.lineTo(tx, pad.top + plotH);
-      ctx.stroke();
-      ctx.setLineDash([]);
+        ctx.strokeStyle = 'rgba(244, 63, 94, 0.45)';
+        ctx.setLineDash([3, 3]);
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(tx, pad.top);
+        ctx.lineTo(tx, pad.top + plotH);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        if (tx > pad.left + 32 && tx < pad.left + plotW - 32) {
+          ctx.font = '500 9px "JetBrains Mono", monospace';
+          ctx.fillStyle = 'rgba(251, 113, 133, 0.85)';
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'top';
+          ctx.fillText(`Stop $${bundle.upperTrigger.toFixed(0)}`, tx + 4, pad.top + 26);
+        }
+      }
     }
 
-    // 2. +-1 SD and +-2 SD subtle vertical bands & bottom probability bell curve
-    const spot = evalParams.spot;
-    const sd1 = Math.max(bundle.sd1Move, spot * 0.005);
+    // 2. +-1 SD subtle vertical band & bottom probability bell curve
     const x1L = xToPx(spot - sd1);
     const x1R = xToPx(spot + sd1);
     ctx.fillStyle = 'rgba(148, 163, 184, 0.035)';
     ctx.fillRect(x1L, pad.top, x1R - x1L, plotH);
 
-    // Bottom probability density silhouette (54px tall along bottom axis)
     const bellMaxH = Math.min(54, plotH * 0.22);
     const peakPdf = normPdf(0);
     ctx.beginPath();
@@ -257,13 +404,26 @@ export const PayoffChartCanvas: React.FC<Props> = ({
     }
 
     // Zero Y horizontal line
-    const zeroY = yToPx(0);
-    ctx.strokeStyle = '#475569';
-    ctx.lineWidth = 1.25;
-    ctx.beginPath();
-    ctx.moveTo(pad.left, zeroY);
-    ctx.lineTo(pad.left + plotW, zeroY);
-    ctx.stroke();
+    if (zeroInPlot) {
+      ctx.strokeStyle = '#475569';
+      ctx.lineWidth = 1.25;
+      ctx.beginPath();
+      ctx.moveTo(pad.left, zeroY);
+      ctx.lineTo(pad.left + plotW, zeroY);
+      ctx.stroke();
+
+      // Robust ATM Interval [L_rob, U_rob] cyan accent bar along zero line
+      if (isPnlMode && bundle.robustAtmBufferPct > 0) {
+        const robL = bundle.robustLowerBe ?? minX;
+        const robU = bundle.robustUpperBe ?? maxX;
+        const rxL = Math.max(pad.left, xToPx(robL));
+        const rxR = Math.min(pad.left + plotW, xToPx(robU));
+        if (rxR > rxL + 2) {
+          ctx.fillStyle = 'rgba(34, 211, 238, 0.35)';
+          ctx.fillRect(rxL, zeroY - 2, rxR - rxL, 4);
+        }
+      }
+    }
 
     // Current Spot vertical slice (Amber dashed)
     const spotX = xToPx(spot);
@@ -279,43 +439,47 @@ export const PayoffChartCanvas: React.FC<Props> = ({
     // 4. Translucent Green (>0) and Coral (<0) fills to zero line for Primary Curve
     const primY = activeSeries.y;
 
-    // Positive clip fill
-    ctx.save();
-    ctx.beginPath();
-    ctx.rect(pad.left, pad.top, plotW, Math.max(0, zeroY - pad.top));
-    ctx.clip();
-    ctx.beginPath();
-    ctx.moveTo(xToPx(prices[0]), zeroY);
-    for (let i = 0; i < prices.length; i++) {
-      ctx.lineTo(xToPx(prices[i]), yToPx(primY[i]));
+    if (zeroY > pad.top + 1) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(pad.left, pad.top, plotW, zeroY - pad.top);
+      ctx.clip();
+      ctx.beginPath();
+      ctx.moveTo(xToPx(prices[0]), zeroY);
+      for (let i = 0; i < prices.length; i++) {
+        const py = Number.isFinite(primY[i]) ? yToPx(primY[i]) : zeroY;
+        ctx.lineTo(xToPx(prices[i]), py);
+      }
+      ctx.lineTo(xToPx(prices[prices.length - 1]), zeroY);
+      ctx.closePath();
+      const posGrad = ctx.createLinearGradient(0, pad.top, 0, zeroY);
+      posGrad.addColorStop(0, 'rgba(16, 185, 129, 0.24)');
+      posGrad.addColorStop(1, 'rgba(16, 185, 129, 0.03)');
+      ctx.fillStyle = posGrad;
+      ctx.fill();
+      ctx.restore();
     }
-    ctx.lineTo(xToPx(prices[prices.length - 1]), zeroY);
-    ctx.closePath();
-    const posGrad = ctx.createLinearGradient(0, pad.top, 0, zeroY);
-    posGrad.addColorStop(0, 'rgba(16, 185, 129, 0.24)');
-    posGrad.addColorStop(1, 'rgba(16, 185, 129, 0.03)');
-    ctx.fillStyle = posGrad;
-    ctx.fill();
-    ctx.restore();
 
-    // Negative clip fill
-    ctx.save();
-    ctx.beginPath();
-    ctx.rect(pad.left, zeroY, plotW, Math.max(0, pad.top + plotH - zeroY));
-    ctx.clip();
-    ctx.beginPath();
-    ctx.moveTo(xToPx(prices[0]), zeroY);
-    for (let i = 0; i < prices.length; i++) {
-      ctx.lineTo(xToPx(prices[i]), yToPx(primY[i]));
+    if (pad.top + plotH - zeroY > 1) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(pad.left, zeroY, plotW, pad.top + plotH - zeroY);
+      ctx.clip();
+      ctx.beginPath();
+      ctx.moveTo(xToPx(prices[0]), zeroY);
+      for (let i = 0; i < prices.length; i++) {
+        const py = Number.isFinite(primY[i]) ? yToPx(primY[i]) : zeroY;
+        ctx.lineTo(xToPx(prices[i]), py);
+      }
+      ctx.lineTo(xToPx(prices[prices.length - 1]), zeroY);
+      ctx.closePath();
+      const negGrad = ctx.createLinearGradient(0, zeroY, 0, pad.top + plotH);
+      negGrad.addColorStop(0, 'rgba(244, 63, 94, 0.03)');
+      negGrad.addColorStop(1, 'rgba(244, 63, 94, 0.22)');
+      ctx.fillStyle = negGrad;
+      ctx.fill();
+      ctx.restore();
     }
-    ctx.lineTo(xToPx(prices[prices.length - 1]), zeroY);
-    ctx.closePath();
-    const negGrad = ctx.createLinearGradient(0, zeroY, 0, pad.top + plotH);
-    negGrad.addColorStop(0, 'rgba(244, 63, 94, 0.03)');
-    negGrad.addColorStop(1, 'rgba(244, 63, 94, 0.22)');
-    ctx.fillStyle = negGrad;
-    ctx.fill();
-    ctx.restore();
 
     // 5. Secondary comparison curves (in P&L modes)
     const drawLine = (
@@ -331,17 +495,27 @@ export const PayoffChartCanvas: React.FC<Props> = ({
       ctx.setLineDash(dash);
       ctx.lineJoin = 'round';
       ctx.beginPath();
+      let started = false;
       for (let i = 0; i < prices.length; i++) {
+        const v = arr[i] * scale;
+        if (!Number.isFinite(v)) {
+          started = false;
+          continue;
+        }
         const px = xToPx(prices[i]);
-        const py = yToPx(arr[i] * scale);
-        if (i === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
+        const py = yToPx(v);
+        if (!started) {
+          ctx.moveTo(px, py);
+          started = true;
+        } else {
+          ctx.lineTo(px, py);
+        }
       }
       ctx.stroke();
       ctx.restore();
     };
 
-    if (chartMode === 'pnl_dollar' || chartMode === 'pnl_roc') {
+    if (isPnlMode) {
       const s = chartMode === 'pnl_roc' ? 100.0 / cap : 1.0;
       if (showExpiryCurve) {
         drawLine(bundle.expiryPnl, s, '#94a3b8', 1.4, [5, 4]);
@@ -355,25 +529,71 @@ export const PayoffChartCanvas: React.FC<Props> = ({
     }
 
     // 6. Primary Curve (Two-tone Emerald >= 0, Coral < 0)
-    ctx.save();
-    ctx.beginPath();
-    ctx.rect(pad.left, pad.top, plotW, Math.max(0, zeroY - pad.top));
-    ctx.clip();
-    drawLine(primY, 1.0, '#10b981', 2.6);
-    ctx.restore();
+    if (zeroY > pad.top) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(pad.left, pad.top, plotW, zeroY - pad.top);
+      ctx.clip();
+      drawLine(primY, 1.0, '#10b981', 2.6);
+      ctx.restore();
+    }
 
-    ctx.save();
-    ctx.beginPath();
-    ctx.rect(pad.left, zeroY, plotW, Math.max(0, pad.top + plotH - zeroY));
-    ctx.clip();
-    drawLine(primY, 1.0, '#f43f5e', 2.6);
-    ctx.restore();
+    if (pad.top + plotH > zeroY) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(pad.left, zeroY, plotW, pad.top + plotH - zeroY);
+      ctx.clip();
+      drawLine(primY, 1.0, '#f43f5e', 2.6);
+      ctx.restore();
+    }
 
-    // 7. Breakeven pills directly on the zero line
-    if (chartMode === 'pnl_dollar' || chartMode === 'pnl_roc') {
+    // 7. Active Leg Strike Markers along bottom border (emerald ▲ long, coral ▼ short)
+    const strikeMap = new Map<number, { longQty: number; shortQty: number }>();
+    for (const l of activeLegs) {
+      const cur = strikeMap.get(l.strike) ?? { longQty: 0, shortQty: 0 };
+      if (l.qty > 0) cur.longQty += l.qty;
+      else cur.shortQty += Math.abs(l.qty);
+      strikeMap.set(l.strike, cur);
+    }
+    const sortedStrikes = Array.from(strikeMap.entries()).sort((a, b) => a[0] - b[0]);
+    let lastStrikeLabelX = -1e9;
+    ctx.font = '500 9px "JetBrains Mono", monospace';
+    for (const [k, info] of sortedStrikes) {
+      if (k < minX || k > maxX) continue;
+      const kx = xToPx(k);
+      const baseY = pad.top + plotH;
+      const isMixed = info.longQty > 0 && info.shortQty > 0;
+      const isLong = info.longQty > 0 && info.shortQty === 0;
+      ctx.fillStyle = isMixed ? '#f59e0b' : isLong ? '#10b981' : '#f43f5e';
+      ctx.beginPath();
+      if (isLong) {
+        ctx.moveTo(kx, baseY - 7);
+        ctx.lineTo(kx - 4, baseY - 1);
+        ctx.lineTo(kx + 4, baseY - 1);
+      } else {
+        ctx.moveTo(kx, baseY - 1);
+        ctx.lineTo(kx - 4, baseY - 7);
+        ctx.lineTo(kx + 4, baseY - 7);
+      }
+      ctx.closePath();
+      ctx.fill();
+
+      if (kx - lastStrikeLabelX > 36 && kx > pad.left + 16 && kx < pad.left + plotW - 16) {
+        ctx.fillStyle = 'rgba(203, 213, 225, 0.72)';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'bottom';
+        ctx.fillText(`${k}`, kx, baseY - 9);
+        lastStrikeLabelX = kx;
+      }
+    }
+
+    // 8. Breakeven pills directly on the zero line with horizontal collision staggering & edge clamping
+    if (isPnlMode && zeroInPlot) {
       ctx.font = '600 10px "JetBrains Mono", monospace';
-      for (const be of bundle.breakevens) {
-        if (be < minX || be > maxX) continue;
+      const visibleBes = bundle.breakevens.filter((be) => be >= minX && be <= maxX);
+      const placed: { xL: number; xR: number; row: number }[] = [];
+
+      for (const be of visibleBes) {
         const bx = xToPx(be);
         ctx.fillStyle = '#f8fafc';
         ctx.beginPath();
@@ -382,23 +602,91 @@ export const PayoffChartCanvas: React.FC<Props> = ({
 
         const txt = `BE $${be.toFixed(1)}`;
         const tw = ctx.measureText(txt).width + 10;
-        const pillY = Math.max(pad.top + 12, Math.min(pad.top + plotH - 16, zeroY - 18));
-        ctx.fillStyle = 'rgba(16, 23, 35, 0.92)';
+        const clampedCx = Math.max(
+          pad.left + tw / 2 + 2,
+          Math.min(pad.left + plotW - tw / 2 - 2, bx)
+        );
+        const xL = clampedCx - tw / 2;
+        const xR = clampedCx + tw / 2;
+
+        let row = 0;
+        while (
+          placed.some((p) => p.row === row && !(xR + 4 < p.xL || xL - 4 > p.xR)) &&
+          row < 3
+        ) {
+          row += 1;
+        }
+        placed.push({ xL, xR, row });
+
+        const rawPillY = zeroY - 20 - row * 17;
+        const pillY = Math.max(pad.top + 22, Math.min(pad.top + plotH - 22, rawPillY));
+
+        ctx.fillStyle = 'rgba(16, 23, 35, 0.94)';
         ctx.strokeStyle = '#334155';
         ctx.lineWidth = 1;
         ctx.beginPath();
-        ctx.roundRect(bx - tw / 2, pillY, tw, 15, 3);
+        ctx.roundRect(xL, pillY, tw, 15, 3);
         ctx.fill();
         ctx.stroke();
 
         ctx.fillStyle = '#e2e8f0';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
-        ctx.fillText(txt, bx, pillY + 7.5);
+        ctx.fillText(txt, clampedCx, pillY + 7.5);
       }
     }
 
-    // 8. Crosshair cursor lines & active dot
+    // 9. SD markers tucked cleanly at bottom inside bell curve (no collision with top Spot tag)
+    ctx.font = '500 9.5px "JetBrains Mono", monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'bottom';
+    for (const mult of [-2, -1, 1, 2]) {
+      const sx = xToPx(spot + mult * sd1);
+      if (sx > pad.left + 18 && sx < pad.left + plotW - 18) {
+        ctx.fillStyle = 'rgba(34, 211, 238, 0.72)';
+        ctx.fillText(`${mult > 0 ? '+' : ''}${mult}σ`, sx, pad.top + plotH - 20);
+      }
+    }
+
+    // 10. Compact on-canvas Curve Legend (top-left)
+    const legendItems: { label: string; color: string; dash: number[] }[] = [
+      {
+        label: isPnlMode
+          ? `Selected (t+${Math.min(evalParams.daysForward, frontDte).toFixed(1)}d)`
+          : activeSeries.label,
+        color: '#10b981',
+        dash: [],
+      },
+    ];
+    if (isPnlMode) {
+      if (showT0Curve) legendItems.push({ label: 'T+0 Now', color: '#22d3ee', dash: [] });
+      if (showExpiryCurve) legendItems.push({ label: expiryLabel, color: '#94a3b8', dash: [4, 3] });
+      if (showConstIvGhost)
+        legendItems.push({ label: 'OptionStrat Ghost', color: '#c084fc', dash: [2, 2] });
+    }
+    ctx.font = '500 9.5px "JetBrains Mono", monospace';
+    let lx = pad.left + 8;
+    const ly = pad.top + 10;
+    for (const item of legendItems) {
+      const itemW = 16 + ctx.measureText(item.label).width + 10;
+      if (lx + itemW > pad.left + plotW - 8) break;
+      ctx.save();
+      ctx.strokeStyle = item.color;
+      ctx.lineWidth = 2;
+      ctx.setLineDash(item.dash);
+      ctx.beginPath();
+      ctx.moveTo(lx, ly);
+      ctx.lineTo(lx + 12, ly);
+      ctx.stroke();
+      ctx.restore();
+      ctx.fillStyle = '#cbd5e1';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(item.label, lx + 16, ly);
+      lx += itemW;
+    }
+
+    // 11. Crosshair cursor lines & active dot (always locked onto curve)
     if (hoverInfo) {
       const hx = xToPx(hoverInfo.price);
       let hoverVal = hoverInfo.point.pnl;
@@ -433,7 +721,7 @@ export const PayoffChartCanvas: React.FC<Props> = ({
 
     ctx.restore(); // end plot clip
 
-    // 9. Outer Axes Labels (JetBrains Mono)
+    // 12. Outer Axes Labels (JetBrains Mono)
     ctx.font = '500 10px "JetBrains Mono", monospace';
     ctx.fillStyle = '#94a3b8';
     ctx.textAlign = 'right';
@@ -460,42 +748,52 @@ export const PayoffChartCanvas: React.FC<Props> = ({
     for (let i = 0; i <= xTicks; i++) {
       const val = minX + (i / xTicks) * (maxX - minX);
       const px = xToPx(val);
-      ctx.fillText(`$${val.toFixed(val >= 1000 ? 0 : 1)}`, px, pad.top + plotH + 7);
+      ctx.fillText(`$${val.toFixed(val >= 1000 ? 0 : 1)}`, px, pad.top + plotH + 8);
     }
 
-    // SD markers on bottom axis
-    for (const mult of [-2, -1, 1, 2]) {
-      const sx = xToPx(spot + mult * sd1);
-      if (sx > pad.left + 20 && sx < pad.left + plotW - 20) {
-        ctx.fillStyle = 'rgba(34, 211, 238, 0.7)';
-        ctx.fillText(`${mult > 0 ? '+' : ''}${mult}σ`, sx, pad.top + 3);
-      }
-    }
-
-    // Spot tag at top
+    // Spot pill at top axis (never collides with +-1 SD markers)
     if (spotX >= pad.left && spotX <= pad.left + plotW) {
-      ctx.fillStyle = '#f59e0b';
-      ctx.fillText(`Spot $${spot.toFixed(2)}`, spotX, pad.top + 3);
+      const sTxt = `Spot $${spot.toFixed(2)}`;
+      ctx.font = '600 10px "JetBrains Mono", monospace';
+      const sw = ctx.measureText(sTxt).width + 10;
+      const sxClamped = Math.max(pad.left + sw / 2, Math.min(pad.left + plotW - sw / 2, spotX));
+      ctx.fillStyle = 'rgba(245, 158, 11, 0.16)';
+      ctx.strokeStyle = 'rgba(245, 158, 11, 0.55)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(sxClamped - sw / 2, 4, sw, 16, 3);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = '#fbbf24';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(sTxt, sxClamped, 12);
     }
   }, [
     bundle,
     dims,
     chartMode,
     activeSeries,
+    activeLegs,
     showT0Curve,
     showExpiryCurve,
     showConstIvGhost,
     yZoomMult,
+    yFocusCore,
     hoverInfo,
     evalParams.spot,
+    evalParams.daysForward,
+    frontDte,
+    expiryLabel,
   ]);
 
   const getPriceFromClientX = (clientX: number): number | null => {
     const canvas = canvasRef.current;
     if (!canvas || bundle.prices.length < 2) return null;
     const rect = canvas.getBoundingClientRect();
-    const padLeft = 64;
-    const padRight = 20;
+    const padLeft = 66;
+    const padRight = 22;
     const plotW = Math.max(10, rect.width - padLeft - padRight);
     const relX = clientX - rect.left - padLeft;
     const frac = Math.min(1, Math.max(0, relX / plotW));
@@ -510,8 +808,8 @@ export const PayoffChartCanvas: React.FC<Props> = ({
     const rect = canvas.getBoundingClientRect();
 
     if (dragRef.current.active) {
-      const padLeft = 64;
-      const padRight = 20;
+      const padLeft = 66;
+      const padRight = 22;
       const plotW = Math.max(10, rect.width - padLeft - padRight);
       const dxPx = e.clientX - dragRef.current.startX;
       const span = dragRef.current.startMax - dragRef.current.startMin;
@@ -526,27 +824,10 @@ export const PayoffChartCanvas: React.FC<Props> = ({
     const hoveredPrice = getPriceFromClientX(e.clientX);
     if (hoveredPrice === null) return;
 
-    const clampedDays = Math.min(Math.max(evalParams.daysForward, 0), frontDte);
-    const pt = evaluatePositionAtPoint(legs, hoveredPrice, clampedDays, evalParams);
-    pt.pnlPct = (pt.pnl / Math.max(bundle.capital, 50.0)) * 100.0;
-    const t0 = evaluatePositionAtPoint(legs, hoveredPrice, 0.0, evalParams);
-    const exp = evaluatePositionAtPoint(
-      legs,
-      hoveredPrice,
-      frontDte,
-      evalParams,
-      evalParams.applyBetaAtExpiry ? undefined : 0.0
-    );
-    const ghost = evaluateOptionStratReference(legs, hoveredPrice, clampedDays, evalParams);
-
-    setHoverInfo({
+    setHoverCursor({
+      price: hoveredPrice,
       xPx: e.clientX - rect.left,
       yPx: e.clientY - rect.top,
-      price: hoveredPrice,
-      t0Pnl: t0.pnl,
-      expPnl: exp.pnl,
-      ghostPnl: ghost.pnl,
-      point: pt,
     });
   };
 
@@ -564,30 +845,11 @@ export const PayoffChartCanvas: React.FC<Props> = ({
     dragRef.current.active = false;
   };
 
-  const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
-    e.preventDefault();
-    if (bundle.prices.length < 2) return;
-    const factor = e.deltaY > 0 ? 1.14 : 0.88;
-
-    // Shift+Wheel zooms Y axis independently; normal wheel zooms X price axis around cursor
-    if (e.shiftKey) {
-      setYZoomMult((prev) => Math.min(4.0, Math.max(0.25, prev * factor)));
-      return;
-    }
-
-    const anchor = getPriceFromClientX(e.clientX) ?? evalParams.spot;
-    const curMin = bundle.prices[0];
-    const curMax = bundle.prices[bundle.prices.length - 1];
-    const nextMin = Math.max(0.5, anchor - (anchor - curMin) * factor);
-    const nextMax = Math.max(nextMin + 1.0, anchor + (curMax - anchor) * factor);
-    setField('zoomMinPrice', nextMin);
-    setField('zoomMaxPrice', nextMax);
-  };
-
   const resetZoom = () => {
     setField('zoomMinPrice', null);
     setField('zoomMaxPrice', null);
     setYZoomMult(1.0);
+    setYFocusCore(false);
   };
 
   const fitRange = (halfWidth: number) => {
@@ -678,12 +940,12 @@ export const PayoffChartCanvas: React.FC<Props> = ({
                   }`}
                 >
                   <span className="w-2 h-0.5 border-t border-dashed border-slate-300 inline-block" />
-                  <span>Front Exp</span>
+                  <span>{expiryLabel}</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => setField('applyBetaAtExpiry', !applyBetaAtExpiry)}
-                  title="Apply Spot-Vol β to Front Expiry tent (default off to match OptionStrat expiration tent)"
+                  title="Apply Spot-Vol β to Front Expiry tent (off by default to match OptionStrat expiration tent)"
                   className={`px-1.5 py-0.5 rounded border cursor-pointer font-mono ${
                     applyBetaAtExpiry
                       ? 'border-amber-500/40 bg-amber-500/15 text-amber-300'
@@ -704,6 +966,22 @@ export const PayoffChartCanvas: React.FC<Props> = ({
                 >
                   <Eye className="w-3 h-3" aria-hidden="true" />
                   <span>OptionStrat Ghost</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setYFocusCore((v) => !v);
+                    setYZoomMult(1.0);
+                  }}
+                  title="Fit Y-axis to +-2.5 SD core tent so extreme tail wings don't compress ATM profit"
+                  className={`px-1.5 py-0.5 rounded border flex items-center gap-1 cursor-pointer ${
+                    yFocusCore
+                      ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300'
+                      : 'border-[#1e293b] text-[#94a3b8] hover:text-[#f8fafc]'
+                  }`}
+                >
+                  <Focus className="w-3 h-3" aria-hidden="true" />
+                  <span>Fit Tent</span>
                 </button>
                 <div className="h-3.5 w-px bg-[#1e293b]" />
               </>
@@ -726,14 +1004,14 @@ export const PayoffChartCanvas: React.FC<Props> = ({
             <button
               type="button"
               onClick={resetZoom}
-              title="Reset X/Y Zoom (or double-click chart)"
+              title="Reset X/Y Zoom (or double-click chart; Shift+Wheel zooms Y around $0)"
               className={`px-1.5 py-0.5 rounded bg-[#101723] border flex items-center gap-1 cursor-pointer ${
-                zoomMinPrice !== null || yZoomMult !== 1.0
+                zoomMinPrice !== null || yZoomMult !== 1.0 || yFocusCore
                   ? 'border-amber-500/40 text-amber-300'
                   : 'border-[#1e293b] text-[#94a3b8] hover:text-[#f8fafc]'
               }`}
             >
-              {zoomMinPrice !== null ? (
+              {zoomMinPrice !== null || yZoomMult !== 1.0 || yFocusCore ? (
                 <RotateCcw className="w-3 h-3" aria-hidden="true" />
               ) : (
                 <Maximize2 className="w-3 h-3" aria-hidden="true" />
@@ -754,7 +1032,7 @@ export const PayoffChartCanvas: React.FC<Props> = ({
           sd1Move={bundle.sd1Move}
         />
       ) : (
-        <div ref={containerRef} className="flex-1 relative w-full h-full">
+        <div ref={containerRef} className="flex-1 min-h-0 relative w-full overflow-hidden">
           <canvas
             ref={canvasRef}
             onMouseMove={handleMouseMove}
@@ -762,11 +1040,10 @@ export const PayoffChartCanvas: React.FC<Props> = ({
             onMouseUp={stopDrag}
             onMouseLeave={() => {
               stopDrag();
-              setHoverInfo(null);
+              setHoverCursor(null);
             }}
-            onWheel={handleWheel}
             onDoubleClick={resetZoom}
-            className="w-full h-full block cursor-crosshair"
+            className="absolute inset-0 w-full h-full block cursor-crosshair"
           />
 
           {/* Floating Precision Crosshair HUD */}
@@ -774,12 +1051,12 @@ export const PayoffChartCanvas: React.FC<Props> = ({
             <div
               style={{
                 left:
-                  hoverInfo.xPx > dims.w - 285
-                    ? Math.max(70, hoverInfo.xPx - 268)
+                  hoverInfo.xPx > dims.w - 295
+                    ? Math.max(70, hoverInfo.xPx - 280)
                     : hoverInfo.xPx + 14,
-                top: Math.max(12, Math.min(dims.h - 148, hoverInfo.yPx - 30)),
+                top: Math.max(12, Math.min(dims.h - 196, hoverInfo.yPx - 30)),
               }}
-              className="pointer-events-none absolute z-20 w-[254px] rounded bg-[#101723]/95 border border-[#334155] p-2 shadow-2xl text-[10px] font-mono space-y-1"
+              className="pointer-events-none absolute z-20 w-[268px] rounded bg-[#101723]/95 border border-[#334155] p-2 shadow-2xl text-[10px] font-mono space-y-1"
             >
               <div className="flex items-center justify-between border-b border-[#1e293b] pb-1">
                 <span className="text-[#f8fafc] font-bold text-[11px]">
@@ -816,14 +1093,14 @@ export const PayoffChartCanvas: React.FC<Props> = ({
                   {hoverInfo.t0Pnl >= 0 ? '+' : '-'}${Math.abs(hoverInfo.t0Pnl).toFixed(2)}
                 </span>
 
-                <span className="text-slate-400 font-sans">Front Expiry:</span>
+                <span className="text-slate-400 font-sans">{expiryLabel}:</span>
                 <span className="text-right text-slate-200">
                   {hoverInfo.expPnl >= 0 ? '+' : '-'}${Math.abs(hoverInfo.expPnl).toFixed(2)}
                 </span>
 
                 {showConstIvGhost && (
                   <>
-                    <span className="text-purple-300 font-sans">Const-IV Ghost:</span>
+                    <span className="text-purple-300 font-sans">OptionStrat Ghost:</span>
                     <span className="text-right text-purple-300">
                       {hoverInfo.ghostPnl >= 0 ? '+' : '-'}$
                       {Math.abs(hoverInfo.ghostPnl).toFixed(2)}
@@ -832,29 +1109,39 @@ export const PayoffChartCanvas: React.FC<Props> = ({
                 )}
               </div>
 
-              <div className="border-t border-[#1e293b] pt-1 grid grid-cols-5 gap-1 text-center">
+              <div className="border-t border-[#1e293b] pt-1 grid grid-cols-7 gap-0.5 text-center">
                 <div>
-                  <div className="text-[9px] text-[#94a3b8]">Δ</div>
+                  <div className="text-[8.5px] text-[#94a3b8]">Δ</div>
                   <div className="text-[#f8fafc]">{hoverInfo.point.delta.toFixed(1)}</div>
                 </div>
                 <div>
-                  <div className="text-[9px] text-[#94a3b8]">Γ</div>
+                  <div className="text-[8.5px] text-[#94a3b8]">Γ</div>
                   <div className="text-[#f8fafc]">{hoverInfo.point.gamma.toFixed(2)}</div>
                 </div>
                 <div>
-                  <div className="text-[9px] text-[#94a3b8]">Θ/d</div>
+                  <div className="text-[8.5px] text-[#94a3b8]">Θ/d</div>
                   <div className={hoverInfo.point.theta >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
                     {hoverInfo.point.theta >= 0 ? '+' : ''}
                     {hoverInfo.point.theta.toFixed(0)}
                   </div>
                 </div>
                 <div>
-                  <div className="text-[9px] text-[#94a3b8]">Vega</div>
+                  <div className="text-[8.5px] text-[#94a3b8]">ν</div>
                   <div className="text-[#f8fafc]">{hoverInfo.point.vega.toFixed(0)}</div>
                 </div>
                 <div>
-                  <div className="text-[9px] text-[#94a3b8]">W-ν</div>
+                  <div className="text-[8.5px] text-[#94a3b8]">Wν</div>
                   <div className="text-cyan-300">{hoverInfo.point.weightedVega.toFixed(0)}</div>
+                </div>
+                <div>
+                  <div className="text-[8.5px] text-[#94a3b8]">Vg</div>
+                  <div className={hoverInfo.point.volga >= 0 ? 'text-emerald-300' : 'text-rose-300'}>
+                    {hoverInfo.point.volga.toFixed(1)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[8.5px] text-[#94a3b8]">Vn</div>
+                  <div className="text-cyan-200">{hoverInfo.point.vanna.toFixed(1)}</div>
                 </div>
               </div>
             </div>

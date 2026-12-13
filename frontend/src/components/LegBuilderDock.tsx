@@ -160,13 +160,14 @@ export const LegBuilderDock: React.FC<Props> = ({ evalParams }) => {
               <th className="py-1 px-1.5 text-right">Δ</th>
               <th className="py-1 px-1.5 text-right">Θ/d</th>
               <th className="py-1 px-1.5 text-right">ν / Wν</th>
+              <th className="py-1 px-1.5 text-right hidden xl:table-cell">Vg / Vn</th>
               <th className="py-1 px-2 w-8 text-right" />
             </tr>
           </thead>
           <tbody className="divide-y divide-[#1e293b]/60 font-mono">
             {activeLegs.length === 0 ? (
               <tr>
-                <td colSpan={12} className="py-8 text-center font-sans text-[#94a3b8]">
+                <td colSpan={13} className="py-8 text-center font-sans text-[#94a3b8]">
                   Select a discovered structure on the left or click "+ Add Leg" to build from scratch.
                 </td>
               </tr>
@@ -204,7 +205,18 @@ export const LegBuilderDock: React.FC<Props> = ({ evalParams }) => {
                           onClick={() => {
                             let next = leg.qty - 1;
                             if (next === 0) next = -1;
-                            updateLeg(leg.uid, { qty: Math.max(-10, next) });
+                            const clamped = Math.max(-10, next);
+                            const patch: Partial<ActiveLeg> = { qty: clamped };
+                            if (Math.sign(clamped) !== Math.sign(leg.qty)) {
+                              const halfSp = Math.max(0, (leg.ask - leg.bid) * 0.5);
+                              const oldDef = leg.mid + (leg.qty > 0 ? 0.3 * halfSp : -0.3 * halfSp);
+                              if (Math.abs(leg.entryPrice - oldDef) < 0.025) {
+                                patch.entryPrice = Number(
+                                  (leg.mid + (clamped > 0 ? 0.3 * halfSp : -0.3 * halfSp)).toFixed(4)
+                                );
+                              }
+                            }
+                            updateLeg(leg.uid, patch);
                           }}
                           className="p-0.5 hover:bg-[#1e293b] rounded text-[#94a3b8] hover:text-[#f8fafc] cursor-pointer"
                         >
@@ -223,7 +235,18 @@ export const LegBuilderDock: React.FC<Props> = ({ evalParams }) => {
                           onClick={() => {
                             let next = leg.qty + 1;
                             if (next === 0) next = 1;
-                            updateLeg(leg.uid, { qty: Math.min(10, next) });
+                            const clamped = Math.min(10, next);
+                            const patch: Partial<ActiveLeg> = { qty: clamped };
+                            if (Math.sign(clamped) !== Math.sign(leg.qty)) {
+                              const halfSp = Math.max(0, (leg.ask - leg.bid) * 0.5);
+                              const oldDef = leg.mid + (leg.qty > 0 ? 0.3 * halfSp : -0.3 * halfSp);
+                              if (Math.abs(leg.entryPrice - oldDef) < 0.025) {
+                                patch.entryPrice = Number(
+                                  (leg.mid + (clamped > 0 ? 0.3 * halfSp : -0.3 * halfSp)).toFixed(4)
+                                );
+                              }
+                            }
+                            updateLeg(leg.uid, patch);
                           }}
                           className="p-0.5 hover:bg-[#1e293b] rounded text-[#94a3b8] hover:text-[#f8fafc] cursor-pointer"
                         >
@@ -424,6 +447,13 @@ export const LegBuilderDock: React.FC<Props> = ({ evalParams }) => {
                       <span className="text-cyan-300">
                         {(g.weightedVega * leg.qty * 100).toFixed(0)}
                       </span>
+                    </td>
+                    <td className="py-1 px-1.5 text-right text-slate-400 whitespace-nowrap hidden xl:table-cell">
+                      <span className={g.volga * leg.qty >= 0 ? 'text-emerald-300' : 'text-rose-300'}>
+                        {(g.volga * leg.qty * 100).toFixed(1)}
+                      </span>{' '}
+                      /{' '}
+                      <span className="text-cyan-200">{(g.vanna * leg.qty * 100).toFixed(1)}</span>
                     </td>
 
                     {/* Remove Leg */}

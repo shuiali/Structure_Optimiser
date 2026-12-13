@@ -206,8 +206,7 @@ class ForwardCurve:
         """
         info = self.by_exp.get(expiration)
         if info is None:
-            rem_T = max(0.0, -days_forward / 365.0)
-            return S * math.exp(self.risk_free_rate * rem_T)
+            return np.maximum(S, 1e-4) if isinstance(S, np.ndarray) else max(float(S), 1e-4)
 
         rem_dte = max(info.dte - days_forward, 0.0)
         rem_T = rem_dte / 365.0
@@ -791,8 +790,9 @@ def calibrate_chain_black76(
             c.volga = volga
             c.vanna = vanna
 
-        atm_opt = min(opts, key=lambda o: abs(o.strike - info.forward))
-        info.atm_iv = atm_opt.iv
+        min_k_dist = min(abs(o.strike - info.forward) for o in opts)
+        atm_opts = [o for o in opts if abs(abs(o.strike - info.forward) - min_k_dist) < 1e-6]
+        info.atm_iv = float(np.mean([o.iv for o in atm_opts]))
 
     return curve, contracts
 
@@ -2079,6 +2079,54 @@ def run_truth_audit(
 # 7. CANDIDATE SCORING & FULL METRIC PACKAGING
 # =============================================================================
 
+def resolve_reference_atm_iv_and_drift(
+    legs: Sequence[Tuple[OptionContract, int]],
+    spot: float,
+    curve: Optional[ForwardCurve],
+    eval_days: float,
+) -> Tuple[float, float]:
+    """
+    Resolves canonical front-expiration ATM IV (never an OTM leg's skewed IV when curve is available)
+    and exact forward-implied risk-neutral log-drift to `eval_days` accounting for residual carry
+    and discrete dividends crossed within (0, eval_days].
+    Matches `resolveReferenceAtmIvAndDrift` in `frontend/src/math/black76.ts` identically.
+    """
+    active = [(c, int(q)) for c, q in legs if int(q) != 0]
+    r = curve.risk_free_rate if curve else RISK_FREE_RATE
+    T_eval = max(eval_days, 0.25) / 365.0
+    if not active:
+        return 0.20, r
+
+    front_dte = min(c.dte for c, _ in active)
+    front_legs = sorted(
+        [c for c, _ in active if abs(c.dte - front_dte) < 1e-6],
+        key=lambda c: (abs(c.strike - spot), c.symbol),
+    )
+    front_exp = front_legs[0].expiration
+    info = curve.by_exp.get(front_exp) if curve is not None else None
+
+    if info is not None and info.atm_iv > 1e-6:
+        raw_iv = info.atm_iv
+    else:
+        atm_contracts = sorted(active, key=lambda x: (abs(x[0].strike - spot), x[0].dte, x[0].symbol))
+        raw_iv = atm_contracts[0][0].iv
+    sigma_ref = max(0.08, min(0.75, float(raw_iv)))
+
+    if curve is not None and info is not None:
+        carry = info.carry_rate
+        pv_div_in_eval = sum(
+            d.amount * math.exp(-r * d.T)
+            for d in curve.dividends
+            if d.dte <= eval_days + 1e-6
+        )
+        expected_spot_rn = max(1e-4, (spot - pv_div_in_eval) * math.exp(carry * T_eval))
+        rn_drift = math.log(expected_spot_rn / max(spot, 1e-4)) / T_eval
+    else:
+        rn_drift = r
+
+    return sigma_ref, rn_drift
+
+
 def evaluate_candidate(
     name: str,
     family: str,
@@ -2115,8 +2163,7 @@ def evaluate_candidate(
     eval_days = min(max(hold_days, 0.05), front_dte)
 
     # Canonical +-4.5 SD decision domain (odd N=201 for exact Simpson quadrature, decoupled from zoom)
-    atm_contracts = sorted(clean_legs, key=lambda x: (abs(x[0].strike - spot), x[0].dte, x[0].symbol))
-    sigma_ref = max(0.08, min(0.75, atm_contracts[0][0].iv))
+    sigma_ref, rn_drift = resolve_reference_atm_iv_and_drift(clean_legs, spot, curve, eval_days)
     T_eval = max(eval_days, 0.25) / 365.0
     sd_move = spot * sigma_ref * math.sqrt(T_eval)
     lo_canon = max(
@@ -2157,7 +2204,11 @@ def evaluate_candidate(
         base_scalar, S_grid, pnl_real, spot, atm_geom
     )
 
-    # Dual expectancy: strict risk-neutral (RV=IV, drift=r) vs declared physical vol (RV/IV ratio)
+    # Dual expectancy:
+    #   - fair_ev_rn: strict risk-neutral RV=IV benchmark (beta=0, forward-implied rn_drift)
+    #   - physical_ev: honest VRP expectancy on constant-surface beta=0 repricing under declared
+    #     RV/IV distribution so ad-hoc spot-vol beta never fabricates free alpha at RV/IV=1.00
+    #   - modelled_pop & expected_shortfall_5pct: realistic curve metrics under physical vol
     rn_metrics = integrate_distribution_metrics(
         S_grid,
         pnl_rn,
@@ -2165,10 +2216,19 @@ def evaluate_candidate(
         sigma_ref,
         T_eval,
         green_intervals,
-        drift=curve.risk_free_rate if curve else RISK_FREE_RATE,
+        drift=rn_drift,
     )
     sigma_phys = min(1.50, max(0.04, sigma_ref * max(0.25, rv_iv_ratio)))
-    phys_metrics = integrate_distribution_metrics(
+    phys_ev_metrics = integrate_distribution_metrics(
+        S_grid,
+        pnl_rn,
+        spot,
+        sigma_phys,
+        T_eval,
+        green_intervals,
+        drift=0.0,
+    )
+    phys_tail_metrics = integrate_distribution_metrics(
         S_grid,
         pnl_real,
         spot,
@@ -2179,9 +2239,9 @@ def evaluate_candidate(
     )
 
     fair_ev_rn = rn_metrics["ev"]
-    physical_ev = phys_metrics["ev"]
-    modelled_pop = phys_metrics["pop_pct"]
-    expected_shortfall_5pct = phys_metrics["expected_shortfall_5pct"]
+    physical_ev = phys_ev_metrics["ev"]
+    modelled_pop = phys_tail_metrics["pop_pct"]
+    expected_shortfall_5pct = phys_tail_metrics["expected_shortfall_5pct"]
 
     pop = modelled_pop
     ev = physical_ev
@@ -2323,7 +2383,7 @@ def evaluate_candidate(
                 "mid": round(c.mid, 4),
                 "entry_price": round(
                     c.mid + (0.30 * (c.ask - c.bid) * 0.5 if q > 0 else -0.30 * (c.ask - c.bid) * 0.5),
-                    2,
+                    4,
                 ),
                 "iv": round(c.iv * 100.0, 4),
                 "delta": round(c.delta, 4),

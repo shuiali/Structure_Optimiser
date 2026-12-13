@@ -7,7 +7,7 @@ import {
   ShieldCheck,
   XCircle,
 } from 'lucide-react';
-import { CurveBundle, TruthAuditResult, TruthGate } from '../math/black76';
+import { CurveBundle, TruthAuditResult } from '../math/black76';
 
 interface Props {
   audit: TruthAuditResult;
@@ -16,12 +16,16 @@ interface Props {
 }
 
 export const TruthAuditBar: React.FC<Props> = ({ audit, bundle, rvIvRatio = 1.0 }) => {
-  const [selectedGate, setSelectedGate] = useState<TruthGate | null>(null);
+  const [selectedGateId, setSelectedGateId] = useState<string | null>(null);
   const [scenariosOpen, setScenariosOpen] = useState(false);
 
   if (!audit || !audit.gates || audit.gates.length === 0) {
     return null;
   }
+
+  const selectedGate = selectedGateId
+    ? audit.gates.find((g) => g.id === selectedGateId) ?? null
+    : null;
 
   const gateTotal = audit.gates.length;
   const overallCls =
@@ -60,7 +64,7 @@ export const TruthAuditBar: React.FC<Props> = ({ audit, bundle, rvIvRatio = 1.0 
               <button
                 key={gate.id}
                 type="button"
-                onClick={() => setSelectedGate(isSelected ? null : gate)}
+                onClick={() => setSelectedGateId(isSelected ? null : gate.id)}
                 title={gate.detail}
                 className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] transition cursor-pointer ${pillCls} ${
                   isSelected ? 'ring-1 ring-cyan-400' : ''
@@ -108,7 +112,7 @@ export const TruthAuditBar: React.FC<Props> = ({ audit, bundle, rvIvRatio = 1.0 
             <span className="truncate">{selectedGate.detail}</span>
             <button
               type="button"
-              onClick={() => setSelectedGate(null)}
+              onClick={() => setSelectedGateId(null)}
               className="text-[#94a3b8] hover:text-[#f8fafc] text-[10px] ml-1 cursor-pointer"
             >
               Close

@@ -1208,8 +1208,13 @@ def search_milp_structures(
         front_dte = min(c.dte for c in pool)
         eval_days = min(max(hold_days, 0.05), front_dte)
 
-        atm_c = min(pool, key=lambda c: abs(c.strike - spot))
-        sigma_ref = max(0.10, min(0.65, atm_c.iv))
+        front_pool = min(pool, key=lambda c: c.dte)
+        front_curve_iv = (
+            curve.by_exp[front_pool.expiration].atm_iv
+            if front_pool.expiration in curve.by_exp and curve.by_exp[front_pool.expiration].atm_iv > 1e-6
+            else min(pool, key=lambda c: abs(c.strike - spot)).iv
+        )
+        sigma_ref = max(0.10, min(0.65, front_curve_iv))
         T_eval = max(eval_days, 0.25) / 365.0
         sd_move = spot * sigma_ref * math.sqrt(T_eval)
 
@@ -1720,7 +1725,15 @@ def run_local_perturbation_beam_search(
                         seen.add(sig)
                         dtes_u = sorted(list({int(round(x.dte)) for x, _ in merged}))
                         d_lbl = "/".join(f"{d}d" for d in dtes_u)
+                        n_exps_mut = len({x.expiration for x, _ in merged})
                         base_name = seed["name"].split(" (")[0]
+                        if n_exps_mut >= 3 and "Double Diagonal" in base_name:
+                            base_name = "3-Exp Split-Diagonal"
+                        elif n_exps_mut >= 3 and "Double Diag" in base_name:
+                            base_name = base_name.replace("Double Diag", "3-Exp Split")
+                        elif family == "milp" and base_name.startswith("MILP ") and "-Exp " in base_name:
+                            suffix = base_name.split("-Exp ", 1)[1]
+                            base_name = f"MILP {n_exps_mut}-Exp {suffix}"
                         tag = f"{base_name} ({d_lbl}) ·Beam"
                         neighbor_proposals.append((tag, family, merged, seed))
 
@@ -1893,7 +1906,9 @@ def run_discovery_scan(
         prev = dedup_by_sig.get(sig)
         if prev is not None:
             _bump_reason(diagnostics, "rejected_by_reason", "duplicate")
-            if float(r.get("score", 0.0)) > float(prev.get("score", 0.0)):
+            prev_tier = ELIGIBILITY_TIER.get(str(prev.get("eligibility", "REJECTED")), 2)
+            cur_tier = ELIGIBILITY_TIER.get(str(r.get("eligibility", "REJECTED")), 2)
+            if (cur_tier, -float(r.get("score", 0.0))) < (prev_tier, -float(prev.get("score", 0.0))):
                 dedup_by_sig[sig] = r
         else:
             dedup_by_sig[sig] = r

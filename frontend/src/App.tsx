@@ -66,7 +66,7 @@ export const App: React.FC = () => {
   const frontDte = useMemo(() => {
     const enabled = activeLegs.filter((l) => l.enabled && l.qty !== 0);
     if (enabled.length === 0) return 7.0;
-    return Math.max(0.25, Math.min(...enabled.map((l) => l.dte)));
+    return Math.max(1 / 1440, Math.min(...enabled.map((l) => l.dte)));
   }, [activeLegs]);
 
   // Continuous 1-minute resolution days forward (no artificial RTH jump distortion)

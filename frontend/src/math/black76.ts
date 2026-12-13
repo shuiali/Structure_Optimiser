@@ -799,11 +799,12 @@ export function evaluatePositionAtPoint(
   const multiExp = new Set(dtes).size > 1;
   const { frontDte: refFrontDte, frontAtmIv } = getFrontReference(active, params.curve);
 
-  const beta = isOptionStratMode
-    ? 0.0
-    : overrideBeta !== undefined
+  const beta =
+    overrideBeta !== undefined
       ? overrideBeta
-      : params.spotVolBeta;
+      : isOptionStratMode
+        ? 0.0
+        : params.spotVolBeta;
   const relMove = (S - params.spot) / Math.max(params.spot, 1e-4);
   const globalShift = params.globalIvOffsetPct / 100.0 + extraIvShiftDec;
   const tiltDec = params.termTiltPct / 100.0;
@@ -824,11 +825,11 @@ export function evaluatePositionAtPoint(
 
   for (const l of active) {
     let fill: number;
-    if (zeroSlippage || isOptionStratMode) {
-      fill = l.mid;
-    } else if (shockOverrides?.entrySlipFrac !== undefined) {
+    if (shockOverrides?.entrySlipFrac !== undefined) {
       const halfSp = Math.max(0.0, (l.ask - l.bid) * 0.5);
       fill = l.mid + (l.qty > 0 ? shockOverrides.entrySlipFrac * halfSp : -shockOverrides.entrySlipFrac * halfSp);
+    } else if (zeroSlippage || isOptionStratMode) {
+      fill = l.mid;
     } else {
       fill = l.entryPrice;
     }
@@ -877,10 +878,11 @@ export function evaluatePositionAtPoint(
 
     const g = black76GreeksScalar(F, l.strike, remDte, effSigma, l.right, r, dF_dS, carryRate);
     const exitFrac = shockOverrides?.exitSlipFrac ?? 0.15;
-    const exitDrag =
-      !zeroSlippage && !isOptionStratMode && params.useRealisticSlippage && remDte > 1e-6
-        ? Math.max(0.0, (l.ask - l.bid) * exitFrac)
-        : 0.0;
+    const applyExitSlip =
+      shockOverrides?.exitSlipFrac !== undefined
+        ? remDte > 1e-6
+        : !zeroSlippage && !isOptionStratMode && params.useRealisticSlippage && remDte > 1e-6;
+    const exitDrag = applyExitSlip ? Math.max(0.0, (l.ask - l.bid) * exitFrac) : 0.0;
     const adjPrice = Math.max(0.0, l.qty > 0 ? g.price - exitDrag : g.price + exitDrag);
 
     totalVal += l.qty * adjPrice * 100.0;
@@ -943,11 +945,12 @@ function makeFastScalarEval(
   const multiExp = new Set(dtes).size > 1;
   const { frontDte: refFrontDte, frontAtmIv } = getFrontReference(active, params.curve);
 
-  const beta = isOptionStratMode
-    ? 0.0
-    : overrideBeta !== undefined
+  const beta =
+    overrideBeta !== undefined
       ? overrideBeta
-      : params.spotVolBeta;
+      : isOptionStratMode
+        ? 0.0
+        : params.spotVolBeta;
   const invSpot = 1.0 / Math.max(params.spot, 1e-4);
   const globalShift = params.globalIvOffsetPct / 100.0 + extraIvShiftDec;
   const tiltDec = params.termTiltPct / 100.0;
@@ -965,13 +968,13 @@ function makeFastScalarEval(
   for (let i = 0; i < active.length; i++) {
     const l = active[i];
     let fill: number;
-    if (zeroSlippage || isOptionStratMode) {
-      fill = l.mid;
-    } else if (shockOverrides?.entrySlipFrac !== undefined) {
+    if (shockOverrides?.entrySlipFrac !== undefined) {
       const halfSp = Math.max(0.0, (l.ask - l.bid) * 0.5);
       fill =
         l.mid +
         (l.qty > 0 ? shockOverrides.entrySlipFrac * halfSp : -shockOverrides.entrySlipFrac * halfSp);
+    } else if (zeroSlippage || isOptionStratMode) {
+      fill = l.mid;
     } else {
       fill = l.entryPrice;
     }
@@ -986,13 +989,16 @@ function makeFastScalarEval(
     const remDte = Math.max(l.dte - effDaysFwd, 0.0);
     const remT = remDte / 365.0;
 
+    // Match projectForward() identically using calendar daysForward & info.dte
     const info = params.curve?.expirations?.[l.expiration];
+    const baseDte = info ? info.dte : l.dte;
+    const fwdRemT = Math.max(baseDte - daysForward, 0.0) / 365.0;
     let pvRemDiv = 0.0;
     let carryMult = 1.0;
     let basisRem = 0.0;
     if (!info) {
-      carryMult = remT > 1e-9 ? Math.exp(rDefault * remT) : 1.0;
-    } else if (remT > 1e-9) {
+      carryMult = fwdRemT > 1e-9 ? Math.exp(rDefault * fwdRemT) : 1.0;
+    } else if (fwdRemT > 1e-9) {
       let pvDiv0 = 0.0;
       for (const div of params.curve?.dividends ?? []) {
         if (div.dte <= info.dte + 1e-6) {
@@ -1002,10 +1008,10 @@ function makeFastScalarEval(
           }
         }
       }
-      carryMult = Math.exp(info.carry_rate * remT);
+      carryMult = Math.exp(info.carry_rate * fwdRemT);
       const fClamped0 = (params.curve!.spot - pvDiv0) * Math.exp(info.carry_rate * info.T);
       const basis0 = info.forward - fClamped0;
-      basisRem = info.T > 1e-9 ? basis0 * (remT / info.T) : 0.0;
+      basisRem = info.T > 1e-9 ? basis0 * (fwdRemT / info.T) : 0.0;
     }
 
     const legIvDec = l.currentIvPct / 100.0;
@@ -1025,10 +1031,11 @@ function makeFastScalarEval(
     const tiltWeight = multiExp ? 1.0 - 2.0 * wExp : 0.0;
     const tenorShift = multiExp ? frontShift * (1.0 - wExp) + backShift * wExp : 0.0;
     const skewShift = l.right === 'P' ? putShift : callShift;
-    const exitDrag =
-      !zeroSlippage && !isOptionStratMode && params.useRealisticSlippage && remDte > 1e-6
-        ? Math.max(0.0, (l.ask - l.bid) * exitFrac)
-        : 0.0;
+    const applyExitSlip =
+      shockOverrides?.exitSlipFrac !== undefined
+        ? remDte > 1e-6
+        : !zeroSlippage && !isOptionStratMode && params.useRealisticSlippage && remDte > 1e-6;
+    const exitDrag = applyExitSlip ? Math.max(0.0, (l.ask - l.bid) * exitFrac) : 0.0;
 
     pre[i] = {
       qty: l.qty,
@@ -1824,16 +1831,46 @@ export function computeFullPayoffBundle(
   const frontDte = Math.min(...active.map((l) => l.dte));
   const clampedDaysFwd = Math.min(Math.max(params.daysForward, 0.0), frontDte);
 
-  // Reference ATM IV for standard-deviation move & probability density
-  const atmLeg = [...active].sort((a, b) =>
-    Math.abs(a.strike - spot) !== Math.abs(b.strike - spot)
-      ? Math.abs(a.strike - spot) - Math.abs(b.strike - spot)
-      : a.dte - b.dte
-  )[0];
-  const sigmaRef = Math.min(0.75, Math.max(0.08, atmLeg.currentIvPct / 100.0));
+  // Reference front-expiration ATM IV & exact forward-implied RN drift (matching Python identically)
+  const frontLegsSorted = active
+    .filter((l) => Math.abs(l.dte - frontDte) < 1e-6)
+    .sort((a, b) =>
+      Math.abs(a.strike - spot) !== Math.abs(b.strike - spot)
+        ? Math.abs(a.strike - spot) - Math.abs(b.strike - spot)
+        : a.symbol.localeCompare(b.symbol)
+    );
+  const frontExp = frontLegsSorted[0].expiration;
+  const frontCurveInfo = params.curve?.expirations?.[frontExp];
+  let rawAtmIv: number;
+  if (frontCurveInfo && frontCurveInfo.atm_iv > 1e-6) {
+    rawAtmIv = frontCurveInfo.atm_iv;
+  } else {
+    const atmLeg = [...active].sort((a, b) =>
+      Math.abs(a.strike - spot) !== Math.abs(b.strike - spot)
+        ? Math.abs(a.strike - spot) - Math.abs(b.strike - spot)
+        : a.dte !== b.dte
+          ? a.dte - b.dte
+          : a.symbol.localeCompare(b.symbol)
+    )[0];
+    rawAtmIv = atmLeg.currentIvPct / 100.0;
+  }
+  const sigmaRef = Math.min(0.75, Math.max(0.08, rawAtmIv));
   const evalDaysForProb = Math.max(clampedDaysFwd, 0.25);
   const Teval = evalDaysForProb / 365.0;
   const sd1Move = spot * sigmaRef * Math.sqrt(Teval);
+
+  const rRate = params.curve?.risk_free_rate ?? DEFAULT_RISK_FREE_RATE;
+  let rnDrift = rRate;
+  if (params.curve && frontCurveInfo) {
+    let pvDivInEval = 0.0;
+    for (const div of params.curve.dividends ?? []) {
+      if (div.dte <= clampedDaysFwd + 1e-6) {
+        pvDivInEval += div.amount * Math.exp(-rRate * div.T);
+      }
+    }
+    const expSpotRn = Math.max(1e-4, (spot - pvDivInEval) * Math.exp(frontCurveInfo.carry_rate * Teval));
+    rnDrift = Math.log(expSpotRn / Math.max(spot, 1e-4)) / Teval;
+  }
 
   // Anchor default X-axis domain strictly to frontDte so scrubbing time NEVER shifts the X-axis
   const sd1Front = spot * sigmaRef * Math.sqrt(Math.max(frontDte, 0.5) / 365.0);
@@ -1899,8 +1936,10 @@ export function computeFullPayoffBundle(
     atmGeom
   );
 
-  // Dual expectancy: risk-neutral (RV=IV, drift=r) vs declared physical vol (RV/IV ratio)
-  const rRate = params.curve?.risk_free_rate ?? DEFAULT_RISK_FREE_RATE;
+  // Dual expectancy:
+  //   - fairEvRn: strict risk-neutral RV=IV benchmark (beta=0, forward-implied rnDrift)
+  //   - physicalEv: honest VRP expectancy on constant-surface beta=0 repricing under declared RV/IV
+  //   - modelledPop & expectedShortfall5Pct: realistic curve metrics under physical vol
   const rnDist = integrateDistributionMetricsClient(
     canonPrices,
     canonRnPnl,
@@ -1908,10 +1947,19 @@ export function computeFullPayoffBundle(
     sigmaRef,
     Teval,
     greenIntervals,
-    rRate
+    rnDrift
   );
   const sigmaPhys = Math.min(1.5, Math.max(0.04, sigmaRef * Math.max(0.25, rvIvRatio)));
-  const physDist = integrateDistributionMetricsClient(
+  const physEvDist = integrateDistributionMetricsClient(
+    canonPrices,
+    canonRnPnl,
+    spot,
+    sigmaPhys,
+    Teval,
+    greenIntervals,
+    0.0
+  );
+  const physTailDist = integrateDistributionMetricsClient(
     canonPrices,
     canonPnl,
     spot,
@@ -1922,9 +1970,9 @@ export function computeFullPayoffBundle(
   );
 
   const fairEvRn = rnDist.ev;
-  const physicalEv = physDist.ev;
-  const modelledPop = physDist.popPct;
-  const expectedShortfall5Pct = physDist.expectedShortfall5Pct;
+  const physicalEv = physEvDist.ev;
+  const modelledPop = physTailDist.popPct;
+  const expectedShortfall5Pct = physTailDist.expectedShortfall5Pct;
   const pop = modelledPop;
   const ev = physicalEv;
   const rocEv = (ev / Math.max(capital, 50.0)) * 100.0;

@@ -551,9 +551,9 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     const halfSp = Math.max(0, (match.ask - match.bid) * 0.5);
     const fill = Number(
-      (match.mid + (current.qty > 0 ? 0.3 * halfSp : -0.3 * halfSp)).toFixed(2)
+      (match.mid + (current.qty > 0 ? 0.3 * halfSp : -0.3 * halfSp)).toFixed(4)
     );
-    const ivPct = Number(((match.iv > 2.5 ? match.iv : match.iv * 100)).toFixed(2));
+    const ivPct = Number(((match.iv > 2.5 ? match.iv : match.iv * 100)).toFixed(4));
 
     set((state) => {
       const nextLegs = state.activeLegs.map((l) =>
@@ -573,6 +573,12 @@ export const useAppStore = create<AppState>((set, get) => ({
               currentIvPct: ivPct,
               oi: match.oi,
               volume: match.volume,
+              quote_ts: match.quote_ts ?? null,
+              underlying_ts: match.underlying_ts ?? null,
+              quote_age_sec: match.quote_age_sec ?? null,
+              data_source: match.data_source,
+              one_sided: match.one_sided ?? false,
+              quote_flags: match.quote_flags ?? [],
             }
           : l
       );
@@ -594,7 +600,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         ? pool.reduce((best, c) => (Math.abs(c.strike - s.spot) < Math.abs(best.strike - s.spot) ? c : best))
         : s.chain[0];
 
-    const ivPct = Number(((pick.iv > 2.5 ? pick.iv : pick.iv * 100)).toFixed(2));
+    const ivPct = Number(((pick.iv > 2.5 ? pick.iv : pick.iv * 100)).toFixed(4));
     const halfSp = Math.max(0, (pick.ask - pick.bid) * 0.5);
 
     const newLeg: ActiveLeg = {
@@ -609,12 +615,18 @@ export const useAppStore = create<AppState>((set, get) => ({
       bid: pick.bid,
       ask: pick.ask,
       mid: pick.mid,
-      entryPrice: Number((pick.mid + 0.3 * halfSp).toFixed(2)),
+      entryPrice: Number((pick.mid + 0.3 * halfSp).toFixed(4)),
       baseIvPct: ivPct,
       currentIvPct: ivPct,
       ivLocked: false,
       oi: pick.oi,
       volume: pick.volume,
+      quote_ts: pick.quote_ts ?? null,
+      underlying_ts: pick.underlying_ts ?? null,
+      quote_age_sec: pick.quote_age_sec ?? null,
+      data_source: pick.data_source,
+      one_sided: pick.one_sided ?? false,
+      quote_flags: pick.quote_flags ?? [],
     };
 
     set((state) => ({
