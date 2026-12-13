@@ -6,7 +6,8 @@ import {
   EvalParams,
   evaluateOptionStratReference,
   evaluatePositionAtPoint,
-  normPdf,
+  lognormalPdfAtPrice,
+  lognormalQuantilePrice,
 } from '../math/black76';
 import { ChartSubMode, useAppStore } from '../store/useAppStore';
 import { HeatmapMatrix } from './HeatmapMatrix';
@@ -58,9 +59,35 @@ export const PayoffChartCanvas: React.FC<Props> = ({
     yPx: number;
   } | null>(null);
 
-  const dragRef = useRef<{ active: boolean; startX: number; startMin: number; startMax: number }>({
+  const dragRef = useRef<{
+    active: boolean;
+    pointerId: number | null;
+    startX: number;
+    startMin: number;
+    startMax: number;
+    moved: boolean;
+  }>({
     active: false,
+    pointerId: null,
     startX: 0,
+    startMin: 0,
+    startMax: 0,
+    moved: false,
+  });
+
+  const activePointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const pinchRef = useRef<{
+    active: boolean;
+    startDist: number;
+    anchorPrice: number;
+    anchorFrac: number;
+    startMin: number;
+    startMax: number;
+  }>({
+    active: false,
+    startDist: 0,
+    anchorPrice: 0,
+    anchorFrac: 0.5,
     startMin: 0,
     startMax: 0,
   });
@@ -359,19 +386,34 @@ export const PayoffChartCanvas: React.FC<Props> = ({
       }
     }
 
-    // 2. +-1 SD subtle vertical band & bottom probability bell curve
-    const x1L = xToPx(spot - sd1);
-    const x1R = xToPx(spot + sd1);
+    // 2. +-1 SD lognormal vertical band & bottom lognormal probability density curve (matching POP/EV)
+    const sigmaPdf = Math.max(bundle.sigmaPhys || 0.2, 1e-4);
+    const tPdf = Math.max(bundle.evalTimeYears || 0.05 / 365.0, 1e-6);
+    const driftPdf = Number.isFinite(bundle.rnDrift) ? bundle.rnDrift : 0.0;
+    const lo1SdPrice = lognormalQuantilePrice(spot, sigmaPdf, tPdf, driftPdf, -1);
+    const hi1SdPrice = lognormalQuantilePrice(spot, sigmaPdf, tPdf, driftPdf, 1);
+    const x1L = xToPx(lo1SdPrice);
+    const x1R = xToPx(hi1SdPrice);
     ctx.fillStyle = 'rgba(148, 163, 184, 0.035)';
     ctx.fillRect(x1L, pad.top, x1R - x1L, plotH);
 
     const bellMaxH = Math.min(54, plotH * 0.22);
-    const peakPdf = normPdf(0);
+    const modePrice = Math.max(
+      1e-4,
+      spot * Math.exp((driftPdf - 1.5 * sigmaPdf * sigmaPdf) * tPdf)
+    );
+    let peakPdf = lognormalPdfAtPrice(modePrice, spot, sigmaPdf, tPdf, driftPdf);
+    const pdfVals = new Array<number>(prices.length);
+    for (let i = 0; i < prices.length; i++) {
+      const pVal = lognormalPdfAtPrice(prices[i], spot, sigmaPdf, tPdf, driftPdf);
+      pdfVals[i] = pVal;
+      if (pVal > peakPdf) peakPdf = pVal;
+    }
+    const safePeak = Math.max(peakPdf, 1e-12);
     ctx.beginPath();
     ctx.moveTo(xToPx(prices[0]), pad.top + plotH);
     for (let i = 0; i < prices.length; i++) {
-      const z = (prices[i] - spot) / sd1;
-      const hFrac = normPdf(z) / peakPdf;
+      const hFrac = pdfVals[i] / safePeak;
       ctx.lineTo(xToPx(prices[i]), pad.top + plotH - hFrac * bellMaxH);
     }
     ctx.lineTo(xToPx(prices[prices.length - 1]), pad.top + plotH);
@@ -634,12 +676,13 @@ export const PayoffChartCanvas: React.FC<Props> = ({
       }
     }
 
-    // 9. SD markers tucked cleanly at bottom inside bell curve (no collision with top Spot tag)
+    // 9. Lognormal SD markers tucked cleanly at bottom inside probability density curve
     ctx.font = '500 9.5px "JetBrains Mono", monospace';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'bottom';
     for (const mult of [-2, -1, 1, 2]) {
-      const sx = xToPx(spot + mult * sd1);
+      const qPrice = lognormalQuantilePrice(spot, sigmaPdf, tPdf, driftPdf, mult);
+      const sx = xToPx(qPrice);
       if (sx > pad.left + 18 && sx < pad.left + plotW - 18) {
         ctx.fillStyle = 'rgba(34, 211, 238, 0.72)';
         ctx.fillText(`${mult > 0 ? '+' : ''}${mult}σ`, sx, pad.top + plotH - 20);
@@ -800,47 +843,148 @@ export const PayoffChartCanvas: React.FC<Props> = ({
     return minX + frac * (maxX - minX);
   };
 
-  const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
+  const updateHoverAtClient = (clientX: number, clientY: number) => {
+    const canvas = canvasRef.current;
+    if (!canvas || bundle.prices.length < 2) return;
+    const rect = canvas.getBoundingClientRect();
+    const hoveredPrice = getPriceFromClientX(clientX);
+    if (hoveredPrice === null) return;
+    setHoverCursor({
+      price: hoveredPrice,
+      xPx: clientX - rect.left,
+      yPx: clientY - rect.top,
+    });
+  };
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const canvas = canvasRef.current;
+    if (!canvas || bundle.prices.length < 2) return;
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore synthetic pointer events without an active browser capture target
+    }
+    activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (activePointersRef.current.size === 2) {
+      // Enter two-finger pinch-to-zoom mode
+      const pts = Array.from(activePointersRef.current.values());
+      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+      const midX = 0.5 * (pts[0].x + pts[1].x);
+      const rect = canvas.getBoundingClientRect();
+      const padLeft = 66;
+      const padRight = 22;
+      const plotW = Math.max(10, rect.width - padLeft - padRight);
+      const frac = Math.min(1, Math.max(0, (midX - rect.left - padLeft) / plotW));
+      const curMin = bundle.prices[0];
+      const curMax = bundle.prices[bundle.prices.length - 1];
+      dragRef.current.active = false;
+      pinchRef.current = {
+        active: true,
+        startDist: Math.max(dist, 8),
+        anchorPrice: curMin + frac * (curMax - curMin),
+        anchorFrac: frac,
+        startMin: curMin,
+        startMax: curMax,
+      };
+      return;
+    }
+
+    if (activePointersRef.current.size === 1) {
+      dragRef.current = {
+        active: true,
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startMin: bundle.prices[0],
+        startMax: bundle.prices[bundle.prices.length - 1],
+        moved: false,
+      };
+      // Tap-to-inspect crosshair for touch/pen immediately shows HUD at tapped strike
+      if (e.pointerType !== 'mouse') {
+        updateHoverAtClient(e.clientX, e.clientY);
+      }
+    }
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
     if (!canvas || bundle.prices.length < 2) return;
     const rect = canvas.getBoundingClientRect();
 
-    if (dragRef.current.active) {
-      const padLeft = 66;
-      const padRight = 22;
-      const plotW = Math.max(10, rect.width - padLeft - padRight);
-      const dxPx = e.clientX - dragRef.current.startX;
-      const span = dragRef.current.startMax - dragRef.current.startMin;
-      const shiftPrice = -(dxPx / plotW) * span;
-      const nextMin = Math.max(0.5, dragRef.current.startMin + shiftPrice);
-      const nextMax = Math.max(nextMin + 1.0, dragRef.current.startMax + shiftPrice);
+    if (activePointersRef.current.has(e.pointerId)) {
+      activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    }
+
+    if (pinchRef.current.active && activePointersRef.current.size >= 2) {
+      const pts = Array.from(activePointersRef.current.values());
+      const curDist = Math.max(8, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
+      const scale = Math.min(5.0, Math.max(0.2, pinchRef.current.startDist / curDist));
+      const anchor = pinchRef.current.anchorPrice;
+      const nextMin = Math.max(0.5, anchor - (anchor - pinchRef.current.startMin) * scale);
+      const nextMax = Math.max(nextMin + 1.0, anchor + (pinchRef.current.startMax - anchor) * scale);
       setField('zoomMinPrice', nextMin);
       setField('zoomMaxPrice', nextMax);
       return;
     }
 
-    const hoveredPrice = getPriceFromClientX(e.clientX);
-    if (hoveredPrice === null) return;
+    if (dragRef.current.active && dragRef.current.pointerId === e.pointerId) {
+      const dxPx = e.clientX - dragRef.current.startX;
+      if (Math.abs(dxPx) > 4 || dragRef.current.moved) {
+        dragRef.current.moved = true;
+        const padLeft = 66;
+        const padRight = 22;
+        const plotW = Math.max(10, rect.width - padLeft - padRight);
+        const span = dragRef.current.startMax - dragRef.current.startMin;
+        const shiftPrice = -(dxPx / plotW) * span;
+        const nextMin = Math.max(0.5, dragRef.current.startMin + shiftPrice);
+        const nextMax = Math.max(nextMin + 1.0, dragRef.current.startMax + shiftPrice);
+        setField('zoomMinPrice', nextMin);
+        setField('zoomMaxPrice', nextMax);
+      }
+      return;
+    }
 
-    setHoverCursor({
-      price: hoveredPrice,
-      xPx: e.clientX - rect.left,
-      yPx: e.clientY - rect.top,
-    });
+    if (activePointersRef.current.size === 0) {
+      updateHoverAtClient(e.clientX, e.clientY);
+    }
   };
 
-  const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (bundle.prices.length < 2) return;
-    dragRef.current = {
-      active: true,
-      startX: e.clientX,
-      startMin: bundle.prices[0],
-      startMax: bundle.prices[bundle.prices.length - 1],
-    };
+  const endPointer = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // Ignore synthetic events
+    }
+    activePointersRef.current.delete(e.pointerId);
+
+    if (activePointersRef.current.size < 2) {
+      pinchRef.current.active = false;
+    }
+
+    if (activePointersRef.current.size === 1) {
+      // Seamlessly hand off remaining finger to single-pointer pan without jump
+      const [[remId, pt]] = Array.from(activePointersRef.current.entries());
+      dragRef.current = {
+        active: true,
+        pointerId: remId,
+        startX: pt.x,
+        startMin: bundle.prices[0],
+        startMax: bundle.prices[bundle.prices.length - 1],
+        moved: true,
+      };
+    } else if (activePointersRef.current.size === 0) {
+      dragRef.current.active = false;
+      dragRef.current.pointerId = null;
+    }
   };
 
-  const stopDrag = () => {
-    dragRef.current.active = false;
+  const handlePointerLeave = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (e.pointerType === 'mouse' && activePointersRef.current.size === 0) {
+      dragRef.current.active = false;
+      setHoverCursor(null);
+    }
   };
 
   const resetZoom = () => {
@@ -1033,14 +1177,14 @@ export const PayoffChartCanvas: React.FC<Props> = ({
         <div ref={containerRef} className="flex-1 min-h-0 relative w-full overflow-hidden">
           <canvas
             ref={canvasRef}
-            onMouseMove={handleMouseMove}
-            onMouseDown={handleMouseDown}
-            onMouseUp={stopDrag}
-            onMouseLeave={() => {
-              stopDrag();
-              setHoverCursor(null);
-            }}
+            onPointerDown={handlePointerDown}
+            onPointerMove={handlePointerMove}
+            onPointerUp={endPointer}
+            onPointerCancel={endPointer}
+            onLostPointerCapture={endPointer}
+            onPointerLeave={handlePointerLeave}
             onDoubleClick={resetZoom}
+            style={{ touchAction: 'none' }}
             className="absolute inset-0 w-full h-full block cursor-crosshair"
           />
 

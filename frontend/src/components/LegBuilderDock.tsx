@@ -20,20 +20,25 @@ export const LegBuilderDock: React.FC<Props> = ({ evalParams }) => {
     chain,
     expirations,
     useRealisticSlippage,
+    pendingContractSubstitution,
+    contractNotice,
     setField,
     updateLeg,
     changeLegContract,
+    confirmPendingContractSubstitution,
+    dismissPendingContractSubstitution,
     addCustomLeg,
     removeLeg,
   } = useAppStore();
 
-  // Map available strikes per expiration in loaded chain
-  const strikesByExp = useMemo(() => {
+  // Map available strikes per (expiration, right) in loaded chain so options match exact contracts
+  const strikesByExpRight = useMemo(() => {
     const map = new Map<string, number[]>();
     for (const c of chain) {
-      const arr = map.get(c.expiration) ?? [];
+      const key = `${c.expiration}|${c.right}`;
+      const arr = map.get(key) ?? [];
       arr.push(c.strike);
-      map.set(c.expiration, arr);
+      map.set(key, arr);
     }
     for (const [k, arr] of map.entries()) {
       map.set(
@@ -98,7 +103,7 @@ export const LegBuilderDock: React.FC<Props> = ({ evalParams }) => {
   };
 
   const stepStrike = (leg: ActiveLeg, dir: -1 | 1) => {
-    const list = strikesByExp.get(leg.expiration) ?? [leg.strike];
+    const list = strikesByExpRight.get(`${leg.expiration}|${leg.right}`) ?? [leg.strike];
     const idx = list.findIndex((s) => Math.abs(s - leg.strike) < 1e-4);
     if (idx >= 0) {
       const nextIdx = Math.min(list.length - 1, Math.max(0, idx + dir));
@@ -141,6 +146,71 @@ export const LegBuilderDock: React.FC<Props> = ({ evalParams }) => {
         </button>
       </div>
 
+      {/* Explicit Contract Substitution Confirmation / Missing Contract Notice */}
+      {pendingContractSubstitution && (
+        <div
+          role="alert"
+          className="px-3 py-1.5 bg-amber-500/12 border-b border-amber-500/35 flex flex-wrap items-center justify-between gap-2 text-[11px]"
+        >
+          <div className="text-amber-200">
+            Exact contract{' '}
+            <span className="font-mono font-semibold">
+              {pendingContractSubstitution.requested.expiration}{' '}
+              {pendingContractSubstitution.requested.strike}
+              {pendingContractSubstitution.requested.right}
+            </span>{' '}
+            is not in the loaded chain. Nearest available is{' '}
+            <span className="font-mono font-semibold text-amber-100">
+              {pendingContractSubstitution.candidate.expiration}{' '}
+              {pendingContractSubstitution.candidate.strike}
+              {pendingContractSubstitution.candidate.right}
+            </span>{' '}
+            (ΔK ${pendingContractSubstitution.distance.toFixed(2)}, bid/ask{' '}
+            {pendingContractSubstitution.candidate.bid.toFixed(2)}/
+            {pendingContractSubstitution.candidate.ask.toFixed(2)}, IV{' '}
+            {(
+              pendingContractSubstitution.candidate.iv > 2.5
+                ? pendingContractSubstitution.candidate.iv
+                : pendingContractSubstitution.candidate.iv * 100
+            ).toFixed(1)}
+            %
+            {pendingContractSubstitution.isTie ? ', equidistant tie' : ''}
+            {pendingContractSubstitution.isStale ? ', stale/one-sided quote' : ''}).
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={confirmPendingContractSubstitution}
+              className="px-2 py-0.5 rounded bg-amber-500/25 hover:bg-amber-500/35 border border-amber-400/50 text-amber-100 font-semibold cursor-pointer"
+            >
+              Confirm Substitution
+            </button>
+            <button
+              type="button"
+              onClick={dismissPendingContractSubstitution}
+              className="px-2 py-0.5 rounded bg-[#090d14] hover:bg-[#172133] border border-[#334155] text-slate-300 cursor-pointer"
+            >
+              Keep Current Leg
+            </button>
+          </div>
+        </div>
+      )}
+      {!pendingContractSubstitution && contractNotice && (
+        <div
+          role="status"
+          className="px-3 py-1.5 bg-rose-500/10 border-b border-rose-500/30 flex items-center justify-between gap-2 text-[11px] text-rose-200"
+        >
+          <span>{contractNotice}</span>
+          <button
+            type="button"
+            onClick={dismissPendingContractSubstitution}
+            className="px-2 py-0.5 rounded bg-[#090d14] border border-[#334155] text-slate-300 cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {/* Dense Aligned Leg Table */}
       <div className="overflow-x-auto">
         <table className="w-full text-left border-collapse text-[11px]">
@@ -171,7 +241,11 @@ export const LegBuilderDock: React.FC<Props> = ({ evalParams }) => {
             ) : (
               activeLegs.map((leg) => {
                 const g = computeLegLiveGreeks(leg);
-                const strikes = strikesByExp.get(leg.expiration) ?? [leg.strike];
+                const strikes =
+                  strikesByExpRight.get(`${leg.expiration}|${leg.right}`) ?? [leg.strike];
+                const strikesWithCurrent = strikes.some((s) => Math.abs(s - leg.strike) < 1e-4)
+                  ? strikes
+                  : [...strikes, leg.strike].sort((a, b) => a - b);
                 const ivDiff = leg.currentIvPct - leg.baseIvPct;
                 const isLong = leg.qty > 0;
 
@@ -300,7 +374,7 @@ export const LegBuilderDock: React.FC<Props> = ({ evalParams }) => {
                           }
                           className="h-6 bg-[#090d14] border border-[#1e293b] rounded px-1 text-[11px] text-[#f8fafc] focus:outline-none focus:border-cyan-400"
                         >
-                          {strikes.map((k) => (
+                          {strikesWithCurrent.map((k) => (
                             <option key={k} value={k}>
                               {k}
                             </option>

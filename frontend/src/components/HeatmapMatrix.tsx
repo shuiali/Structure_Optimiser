@@ -41,11 +41,25 @@ export const HeatmapMatrix: React.FC<Props> = ({
       const frac = c / (cols - 1);
       const d = frac * frontDte;
       const dt = new Date(baseMs + d * 86_400_000);
-      const md = dt.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-      const hm = dt.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false });
+      const md = dt.toLocaleDateString('en-US', {
+        month: 'short',
+        day: 'numeric',
+        timeZone: 'America/New_York',
+      });
+      const hm = dt.toLocaleTimeString('en-US', {
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+        timeZone: 'America/New_York',
+      });
       timeSteps.push({
         days: d,
-        label: c === 0 ? 'Now' : c === cols - 1 ? `Exp (${frontDte.toFixed(1)}d)` : `${md} ${hm}`,
+        label:
+          c === 0
+            ? 'Now'
+            : c === cols - 1
+              ? `Exp (${frontDte.toFixed(1)}d)`
+              : `${md} ${hm} ET`,
         isExpiry: c === cols - 1,
       });
     }

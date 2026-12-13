@@ -242,6 +242,53 @@ export type ChartSubMode =
   | 'wvega'
   | 'heatmap';
 
+export interface PendingContractSubstitution {
+  uid: string;
+  requested: { expiration: string; strike: number; right: 'C' | 'P' };
+  candidate: ChainContract;
+  distance: number;
+  isTie: boolean;
+  isStale: boolean;
+}
+
+export type ContractMatchResolution =
+  | { kind: 'exact'; contract: ChainContract }
+  | { kind: 'substitute'; contract: ChainContract; distance: number; isTie: boolean; isStale: boolean }
+  | { kind: 'missing'; reason: string };
+
+export function resolveLegContractChange(
+  chain: ChainContract[],
+  expiration: string,
+  strike: number,
+  right: 'C' | 'P'
+): ContractMatchResolution {
+  const pool = chain.filter((c) => c.expiration === expiration && c.right === right);
+  if (pool.length === 0) {
+    return {
+      kind: 'missing',
+      reason: `No ${right === 'C' ? 'CALL' : 'PUT'} contracts are loaded for ${expiration}.`,
+    };
+  }
+  const exact = pool.find((c) => Math.abs(c.strike - strike) < 1e-4);
+  if (exact) {
+    return { kind: 'exact', contract: exact };
+  }
+  const sorted = [...pool].sort((a, b) => {
+    const da = Math.abs(a.strike - strike);
+    const db = Math.abs(b.strike - strike);
+    if (Math.abs(da - db) > 1e-6) return da - db;
+    return a.strike - b.strike;
+  });
+  const best = sorted[0];
+  const distance = Math.abs(best.strike - strike);
+  const isTie = sorted.length > 1 && Math.abs(Math.abs(sorted[1].strike - strike) - distance) <= 1e-4;
+  const isStale = Boolean(
+    best.one_sided ||
+      (best.quote_flags && best.quote_flags.some((f) => f === 'stale' || f === 'synthetic_placeholder'))
+  );
+  return { kind: 'substitute', contract: best, distance, isTie, isStale };
+}
+
 export interface AppState {
   // Navigation & layout
   activeTab: 'lab' | 'paper';
@@ -312,13 +359,25 @@ export interface AppState {
   paperPositions: PaperPositionRecord[];
   isPaperLoading: boolean;
 
+  // Explicit contract substitution confirmation (never silently swap strikes)
+  pendingContractSubstitution: PendingContractSubstitution | null;
+  contractNotice: string | null;
+
   // Actions
   setField: <K extends keyof AppState>(key: K, val: AppState[K]) => void;
   runScan: () => Promise<void>;
   selectCandidate: (id: string) => void;
   cloneActiveToCustom: () => void;
   updateLeg: (uid: string, patch: Partial<ActiveLeg>) => void;
-  changeLegContract: (uid: string, expiration: string, strike: number, right: 'C' | 'P') => void;
+  changeLegContract: (
+    uid: string,
+    expiration: string,
+    strike: number,
+    right: 'C' | 'P',
+    allowSubstitute?: boolean
+  ) => void;
+  confirmPendingContractSubstitution: () => void;
+  dismissPendingContractSubstitution: () => void;
   addCustomLeg: () => void;
   removeLeg: (uid: string) => void;
   resetAllLegIvs: () => void;
@@ -411,6 +470,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
   paperPositions: [],
   isPaperLoading: false,
+  pendingContractSubstitution: null,
+  contractNotice: null,
 
   setField: (key, val) => set({ [key]: val } as Partial<AppState>),
 
@@ -573,19 +634,37 @@ export const useAppStore = create<AppState>((set, get) => ({
     }));
   },
 
-  changeLegContract: (uid, expiration, strike, right) => {
+  changeLegContract: (uid, expiration, strike, right, allowSubstitute = false) => {
     const s = get();
     const current = s.activeLegs.find((l) => l.uid === uid);
     if (!current) return;
 
-    // Match exact contract in loaded chain, or nearest strike in that expiration & right
-    const pool = s.chain.filter((c) => c.expiration === expiration && c.right === right);
-    if (pool.length === 0) return;
+    const resolution = resolveLegContractChange(s.chain, expiration, strike, right);
+    if (resolution.kind === 'missing') {
+      set({
+        pendingContractSubstitution: null,
+        contractNotice: `${resolution.reason} Leg ${current.symbol} was left unchanged.`,
+      });
+      return;
+    }
 
-    const match = pool.reduce((best, c) =>
-      Math.abs(c.strike - strike) < Math.abs(best.strike - strike) ? c : best
-    );
+    if (resolution.kind === 'substitute' && !allowSubstitute) {
+      // Never silently substitute a missing strike or overwrite price/IV without user confirmation
+      set({
+        pendingContractSubstitution: {
+          uid,
+          requested: { expiration, strike, right },
+          candidate: resolution.contract,
+          distance: resolution.distance,
+          isTie: resolution.isTie,
+          isStale: resolution.isStale,
+        },
+        contractNotice: null,
+      });
+      return;
+    }
 
+    const match = resolution.contract;
     const halfSp = Math.max(0, (match.ask - match.bid) * 0.5);
     const fill = Number(
       (match.mid + (current.qty > 0 ? 0.3 * halfSp : -0.3 * halfSp)).toFixed(4)
@@ -622,9 +701,27 @@ export const useAppStore = create<AppState>((set, get) => ({
       const frontDte = Math.min(...nextLegs.map((nl) => nl.dte));
       return {
         activeLegs: nextLegs,
+        pendingContractSubstitution: null,
+        contractNotice: null,
         minutesForward: Math.min(state.minutesForward, Math.round(frontDte * 1440)),
       };
     });
+  },
+
+  confirmPendingContractSubstitution: () => {
+    const pending = get().pendingContractSubstitution;
+    if (!pending) return;
+    get().changeLegContract(
+      pending.uid,
+      pending.candidate.expiration,
+      pending.candidate.strike,
+      pending.candidate.right,
+      true
+    );
+  },
+
+  dismissPendingContractSubstitution: () => {
+    set({ pendingContractSubstitution: null, contractNotice: null });
   },
 
   addCustomLeg: () => {

@@ -166,9 +166,12 @@ export const TopCommandBar: React.FC = () => {
                 <input
                   aria-label="Synthetic spot price"
                   type="number"
+                  min={0}
                   step="1"
                   value={syntheticSpot}
-                  onChange={(e) => setField('syntheticSpot', Number(e.target.value) || 0)}
+                  onChange={(e) =>
+                    setField('syntheticSpot', Math.max(0, Number(e.target.value) || 0))
+                  }
                   onKeyDown={handleKeyDown}
                   className="w-13 bg-transparent font-mono text-[#f8fafc] focus:outline-none"
                 />
@@ -248,7 +251,13 @@ export const TopCommandBar: React.FC = () => {
               type="number"
               min={0}
               value={minDte}
-              onChange={(e) => setField('minDte', Math.max(0, Number(e.target.value)))}
+              onChange={(e) => {
+                const nextMin = Math.max(0, Number(e.target.value) || 0);
+                setField('minDte', nextMin);
+                if (nextMin > maxDte) {
+                  setField('maxDte', Math.max(1, nextMin));
+                }
+              }}
               className="w-8 bg-transparent font-mono text-right text-[#f8fafc] focus:outline-none"
             />
             <span className="text-slate-600 mx-1">–</span>
@@ -257,7 +266,13 @@ export const TopCommandBar: React.FC = () => {
               type="number"
               min={1}
               value={maxDte}
-              onChange={(e) => setField('maxDte', Math.max(1, Number(e.target.value)))}
+              onChange={(e) => {
+                const nextMax = Math.max(1, Number(e.target.value) || 1);
+                setField('maxDte', nextMax);
+                if (minDte > nextMax) {
+                  setField('minDte', nextMax);
+                }
+              }}
               className="w-9 bg-transparent font-mono text-[#f8fafc] focus:outline-none"
             />
           </div>

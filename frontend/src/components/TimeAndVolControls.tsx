@@ -20,11 +20,13 @@ function formatOffsetLabel(minutesFwd: number, timeAnchorIso: string | null): st
     weekday: 'short',
     month: 'short',
     day: 'numeric',
+    timeZone: 'America/New_York',
   });
   const timePart = target.toLocaleTimeString('en-US', {
     hour: '2-digit',
     minute: '2-digit',
     hour12: false,
+    timeZone: 'America/New_York',
   });
 
   const deltaParts: string[] = [];
@@ -32,7 +34,7 @@ function formatOffsetLabel(minutesFwd: number, timeAnchorIso: string | null): st
   if (h > 0 || d > 0) deltaParts.push(`${h}h`);
   deltaParts.push(`${m}m`);
 
-  return `${datePart}, ${timePart} (+${deltaParts.join(' ')})`;
+  return `${datePart}, ${timePart} ET (+${deltaParts.join(' ')})`;
 }
 
 export const TimeAndVolControls: React.FC<Props> = ({ frontDte }) => {

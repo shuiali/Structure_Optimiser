@@ -201,6 +201,9 @@ export interface CurveBundle {
   lowerTrigger: number | null;
   upperTrigger: number | null;
   sd1Move: number;
+  sigmaPhys: number;
+  rnDrift: number;
+  evalTimeYears: number;
   maxProfit: number;
   worstGridLoss: number;
   capital: number | null;
@@ -1570,6 +1573,36 @@ function extractGreenIntervalsAndBreakevensClient(
   };
 }
 
+export function lognormalPdfAtPrice(
+  price: number,
+  spot: number,
+  sigma: number,
+  T: number,
+  drift: number
+): number {
+  if (!(price > 0) || !(spot > 0)) return 0.0;
+  const sig = Math.max(sigma, 1e-4);
+  const TEval = Math.max(T, 1e-6);
+  const sigSqrtT = sig * Math.sqrt(TEval);
+  const z = (Math.log(price / spot) - (drift - 0.5 * sig * sig) * TEval) / sigSqrtT;
+  return normPdf(z) / (price * sigSqrtT);
+}
+
+export function lognormalQuantilePrice(
+  spot: number,
+  sigma: number,
+  T: number,
+  drift: number,
+  zMult: number
+): number {
+  const sig = Math.max(sigma, 1e-4);
+  const TEval = Math.max(T, 1e-6);
+  return Math.max(
+    1e-4,
+    spot * Math.exp((drift - 0.5 * sig * sig) * TEval + zMult * sig * Math.sqrt(TEval))
+  );
+}
+
 function integrateDistributionMetricsClient(
   SGrid: number[],
   pnlGrid: number[],
@@ -2009,6 +2042,9 @@ export function computeFullPayoffBundle(
       lowerTrigger: null,
       upperTrigger: null,
       sd1Move: spot * 0.02,
+      sigmaPhys: 0.2,
+      rnDrift: params.curve?.risk_free_rate ?? DEFAULT_RISK_FREE_RATE,
+      evalTimeYears: Math.max(params.daysForward, 0.05) / 365.0,
       maxProfit: 0,
       worstGridLoss: 0,
       capital: 0,
@@ -2332,6 +2368,9 @@ export function computeFullPayoffBundle(
     lowerTrigger,
     upperTrigger,
     sd1Move,
+    sigmaPhys,
+    rnDrift,
+    evalTimeYears: Teval,
     maxProfit,
     worstGridLoss,
     capital,
