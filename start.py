@@ -56,7 +56,7 @@ def main() -> None:
 
     ensure_frontend_built(force_rebuild=args.rebuild)
     print(f"\nOption Architect v2.0 Workstation ready -> http://{args.host}:{args.port}\n")
-    uvicorn.run("backend.main:app", host=args.host, port=args.port, reload=args.reload)
+    uvicorn.run("backend.main:app", host=args.host, port=args.port, reload=args.reload, loop="asyncio")
 
 
 if __name__ == "__main__":

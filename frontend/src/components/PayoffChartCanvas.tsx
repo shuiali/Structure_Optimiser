@@ -48,7 +48,7 @@ export const PayoffChartCanvas: React.FC<Props> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [dims, setDims] = useState<{ w: number; h: number }>({ w: 900, h: 420 });
   const [yZoomMult, setYZoomMult] = useState<number>(1.0);
-  const [yFocusCore, setYFocusCore] = useState<boolean>(false);
+  const [yFocusCore, setYFocusCore] = useState<boolean>(true);
   const [hoverCursor, setHoverCursor] = useState<{
     price: number;
     xPx: number;

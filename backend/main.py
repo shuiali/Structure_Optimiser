@@ -786,7 +786,10 @@ async def serve_spa(full_path: str):
 
     index_html = (dist_root / "index.html").resolve()
     if index_html.is_relative_to(dist_root) and index_html.is_file():
-        return FileResponse(str(index_html))
+        return FileResponse(
+            str(index_html),
+            headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+        )
     return PlainTextResponse(
         "Option Architect v2.0 API is running. Build the frontend (`cd frontend && npm run build`) or run `python start.py`.",
         status_code=200,

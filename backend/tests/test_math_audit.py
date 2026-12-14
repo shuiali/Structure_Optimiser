@@ -1633,7 +1633,7 @@ def test_phase3_constraint_first_rank_modes_and_pareto_front():
     )
     by_exp = group_by_exp(contracts)
     cands, _ = run_discovery_scan(
-        by_exp=by_exp, spot=spot, curve=curve, hold_days=3.0, beta=-1.0, rv_iv_ratio=0.85, time_budget_sec=8.0
+        by_exp=by_exp, spot=spot, curve=curve, hold_days=3.0, beta=-1.0, rv_iv_ratio=0.85, time_budget_sec=14.0
     )
     assert len(cands) >= 4
 

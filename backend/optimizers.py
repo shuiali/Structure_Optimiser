@@ -1,34 +1,35 @@
 """
-Band-First Dual-Surface MILP Discovery Engine.
+Free-Form Multi-Expiration Dual-Surface MILP Discovery Engine.
 
-Goal: discover defined-risk option structures whose connected profit zone around ATM is GREEN on
-BOTH sides out to +-1 sigma (ideally +-2 sigma) of the front-expiry ATM implied move, at the
-selected hold horizon AND at earlier horizons so the green band rolls with time.
+Goal: discover creative, unrestricted multi-expiration defined-risk option structures (3 to 8 legs
+across 2 to 4 expirations — ratio butterflies, broken-wing diagonals, split-strike calendars,
+flyagonals, and exotic term hybrids, NOT just plain iron condors) whose connected profit zone
+around ATM is genuinely GREEN on BOTH sides out to +-1 sigma .. +-2 sigma+.
 
-Anti-Mirage Guarantee
----------------------
-For fixed market inputs the P&L of any structure at scenario (S_k, horizon h, spot-vol beta) is
-EXACTLY LINEAR in the signed leg quantities:
-
-    PnL_k = sum_i  qp_i * M_buy[k, i]  +  qm_i * M_sell[k, i]
-
-where `M_buy` / `M_sell` are single-leg P&L columns produced by the SAME pricing function the rest
-of the app uses (`price_structure_grid`, with forward-variance reference pinned to the window's
-front expiry).
-
-Crucially, band rows are enforced under BOTH `beta = spot_vol_beta` (realistic skew-vol dynamics)
-AND `beta = 0.0` (constant IV / flat vol). That makes it mathematically impossible for the MILP to
-game linear spot-vol beta by loading up deep OTM puts to fabricate a fake profit band: every
-discovered structure must be genuinely green across +-z sigma under BOTH surfaces AND across
-rolling time horizons (t/2 and t).
+Key Mathematical Principles
+---------------------------
+1. **Unrestricted Multi-Expiration Search**:
+   Every MILP solve operates over a multi-expiration pool (2-exp and 3-exp tenors spanning front,
+   mid, and back expirations) with dense call + put strikes across +-2.5 sigma, 3 to 8 legs, free
+   integer ratios up to `max_leg_qty`, and NO artificial theta/gamma/wvega walls.
+2. **Genuine Two-Sided Dual-Surface Band (Zero Mirages)**:
+   For fixed market inputs, single-leg P&L columns from `price_structure_grid` make structure P&L
+   EXACTLY linear in leg quantities. Two-sided band constraints enforce `PnL >= margin` on BOTH
+   downside AND upside around ATM under BOTH realistic `spot_vol_beta` AND flat-IV `beta = 0.0`,
+   while EV uses the neutral `beta = 0.0` surface so the solver can never game spot-vol beta.
+3. **Soft Rolling-Time & IV-Shock Objectives**:
+   Half-hold (`t/2`) rolling greenness and `+-3%` IV-shock resilience are rewarded softly in the
+   objective rather than imposed as rigid infeasibility walls, preserving creative multi-exp
+   structures while strongly promoting rolling-time green bands.
+4. **Thread-Safe Sequential HiGHS Execution**:
+   Avoids running `scipy.optimize.milp` inside a `ThreadPoolExecutor` (which triggers CPython's
+   non-thread-safe `warnings.catch_warnings` corruption).
 """
 
 from __future__ import annotations
 
 import math
-import os
 import time
-from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -47,18 +48,20 @@ AUDIT_TIER = {"PASS": 0, "WARN": 1, "FAIL": 2}
 ELIGIBILITY_TIER = {"QUALIFIED": 0, "WARN": 1, "REJECTED": 2}
 VALID_RANK_MODES = ("balanced", "buffer", "expectancy", "score")
 
-DELTA_LIMIT_SHARES = 10.0  # |net delta| in shares of underlying (per 100-multiplier lots)
-SIGMA_LADDER = (2.0, 1.5, 1.25, 1.0, 0.75, 0.5)
-MAX_LEGS = 6
+DELTA_LIMIT_SHARES = 10.0  # |net delta| in underlying shares
+SIGMA_LADDER = (2.0, 1.5, 1.25, 1.0, 0.75)
+MAX_LEGS = 8
 MIN_MARGIN_USD = 2.0
 
-# Scenario universe in units of sd_h = spot * sigma_ref * sqrt(h / 365)
+# Dense symmetric two-sided scenario universe in units of sd_eval = spot * sigma_ref * sqrt(eval_days / 365)
 _U_BAND = np.round(np.linspace(-2.0, 2.0, 25), 6)
-_U_TAIL = np.array([-6.0, -4.5, -3.5, -2.75, 2.75, 3.5, 4.5, 6.0])
+_U_TAIL = np.array([-5.0, -3.5, -2.75, 2.75, 3.5, 5.0])
 U_ALL = np.unique(np.concatenate([_U_BAND, _U_TAIL]))
-_U_IV = np.round(np.linspace(-1.0, 1.0, 7), 6)
-_U_EV = np.linspace(-4.5, 4.5, 51)
+_U_HALF = np.round(np.linspace(-1.25, 1.25, 9), 6)
 IV_SHOCK = 0.03
+
+_CALL_DELTAS = (0.65, 0.55, 0.45, 0.35, 0.25, 0.16, 0.10)
+_PUT_DELTAS = (-0.65, -0.55, -0.45, -0.35, -0.25, -0.16, -0.10)
 
 
 # =============================================================================
@@ -132,29 +135,8 @@ def _bump_reason(diagnostics: Optional[dict], bucket: str, reason: str, count: i
     tbl[reason] = int(tbl.get(reason, 0)) + count
 
 
-def _merge_diagnostics(dst: dict, parts: List[dict]) -> None:
-    for d in parts:
-        dst["windows"].extend(d["windows"])
-        dst["candidates_generated"] += d["candidates_generated"]
-        dst["milp_status"].extend(d["milp_status"])
-        for k, v in d["rejected_by_reason"].items():
-            _bump_reason(dst, "rejected_by_reason", k, v)
-        sm, ds = dst["milp_summary"], d["milp_summary"]
-        for k in ("runs", "optimal", "time_limit", "infeasible", "accepted"):
-            sm[k] += ds[k]
-        sm["hit_time_limit"] = sm["hit_time_limit"] or ds["hit_time_limit"]
-        sm["budget_exhausted"] = sm["budget_exhausted"] or ds["budget_exhausted"]
-        if ds["max_mip_gap"] is not None:
-            sm["max_mip_gap"] = max(sm["max_mip_gap"] or 0.0, ds["max_mip_gap"])
-        for z, v in d["band_feasibility"].items():
-            t = dst["band_feasibility"].setdefault(z, {"solves": 0, "feasible": 0})
-            t["solves"] += v["solves"]
-            t["feasible"] += v["feasible"]
-    dst["windows"].sort(key=lambda w: w["window"])
-
-
 # =============================================================================
-# 1. CLASSIFICATION (constraint-first, honest anti-mirage reasons)
+# 1. CLASSIFICATION & CONSTRAINT-FIRST RANKING
 # =============================================================================
 
 HARD_AUDIT_GATES = {
@@ -171,10 +153,10 @@ def enrich_and_classify_candidate(
 ) -> dict:
     """
     Attaches derived metrics and an explicit constraint-first verdict:
-      QUALIFIED : ATM green, positive physical EV, green band >= `min_band_sigma` on BOTH sides
+      QUALIFIED : ATM green, positive physical EV, two-sided green band >= `min_band_sigma`
                   (and flat-IV beta=0 band >= 0.75 * min_band_sigma — never a spot-vol mirage),
-                  delta neutral, modelled POP >= 55%, and Truth Audit != FAIL.
-      WARN      : positive ATM & EV with valid risk, but misses a soft target (reasons listed).
+                  delta neutral, modelled POP >= 55%, and Truth Audit PASS.
+      WARN      : valid defined-risk positive-ATM structure missing a soft criterion.
       REJECTED  : red ATM core, negative EV, or hard audit FAIL.
     """
     cap = max(float(cand.get("capital", 0.0)), 50.0)
@@ -247,17 +229,16 @@ def _composite(r: dict) -> float:
     pop = float(r.get("modelled_pop", r.get("pop", 0.0)))
     ev_roc = float(np.clip((float(r.get("physical_ev", r.get("ev", 0.0))) / cap) * 100.0, -20.0, 40.0))
     iv_det = float(r.get("iv_deterioration", 0.0))
-    n_legs = len(r.get("legs") or [])
-    cap_pen = 6.0 * max(0.0, math.log10(cap / 500.0))
-    leg_pen = 1.0 * max(0, n_legs - 4)
+    multi_exp_bonus = 4.0 if int(r.get("num_exps", 1)) >= 3 else (2.0 if int(r.get("num_exps", 1)) >= 2 else 0.0)
+    cap_pen = 5.0 * max(0.0, math.log10(cap / 500.0))
     return (
-        36.0 * eff_band
+        38.0 * eff_band
         + 14.0 * roll_min
         + 0.45 * pop
-        + 2.2 * ev_roc
+        + 2.4 * ev_roc
+        + multi_exp_bonus
         - 0.8 * iv_det
         - cap_pen
-        - leg_pen
     )
 
 
@@ -272,7 +253,7 @@ def rank_candidates(results: Sequence[dict], sort_mode: str = "balanced") -> Lis
             tier = AUDIT_TIER.get(str((r.get("audit") or {}).get("overall", "FAIL")), 2)
         cap = max(float(r.get("capital", 0.0)), 50.0)
         ev_cap = float(r.get("physical_ev", r.get("ev", 0.0))) / cap
-        band = float(r.get("green_sigma_sym", 0.0))
+        band = min(float(r.get("green_sigma_sym", 0.0)), float(r.get("beta0_green_sigma_sym", 99.0)))
         comp = _composite(r)
         sc = float(r.get("score", 0.0))
         if mode == "score":
@@ -322,93 +303,74 @@ def mark_pareto_front(candidates: List[dict]) -> List[dict]:
 
 
 # =============================================================================
-# 2. EXPIRY WINDOWS & STRIKE POOLS
+# 2. MULTI-EXPIRATION WINDOWS & STRIKE POOLS
 # =============================================================================
 
 def _select_windows(exps: List[str], by_exp: Dict[str, List[OptionContract]], hold_days: float) -> List[List[str]]:
-    """Diverse single, pair, and triple expiry windows spanning the whole loaded chain."""
+    """
+    Constructs rich 2-expiration and 3-expiration windows spanning front, mid, and back tenors
+    so the MILP discovers creative multi-expiration hybrids instead of trivial 1-exp iron condors.
+    """
     dte = {e: by_exp[e][0].dte for e in exps}
-    viable = [e for e in exps if dte[e] >= max(1.0, hold_days)] or list(exps)
+    viable = [e for e in exps if dte[e] >= max(1.5, hold_days)] or list(exps)
     viable = sorted(viable, key=lambda e: dte[e])
+    n = len(viable)
+
     windows: List[List[str]] = []
     seen: set = set()
 
     def add(w: List[str]) -> None:
-        key = tuple(w)
-        if key not in seen:
+        ordered = sorted(list(dict.fromkeys(w)), key=lambda e: (dte[e], e))
+        key = tuple(ordered)
+        if ordered and key not in seen:
             seen.add(key)
-            windows.append(list(w))
+            windows.append(ordered)
 
-    # Front singles (iron condors / butterflies / broken-wing structures)
-    for e in viable[:3]:
-        add([e])
+    if n >= 4:
+        add([viable[0], viable[1], viable[min(3, n - 1)]])            # Front 3-exp cluster
+        add([viable[0], viable[n // 2], viable[-1]])                   # Full-span 3-exp
+        add([viable[0], viable[2], viable[min(5, n - 1)]])             # Near-Mid 3-exp
+        add([viable[1], viable[n // 2], viable[-1]])                   # Swing 3-exp
+        add([viable[0], viable[min(2, n - 1)]])                        # Fast 2-exp
+        add([viable[0], viable[min(4, n - 1)]])                        # Mid 2-exp
+        add([viable[1], viable[min(4, n - 1)]])                        # Swing 2-exp
+    elif n == 3:
+        add([viable[0], viable[1], viable[2]])
+        add([viable[0], viable[1]])
+        add([viable[0], viable[2]])
+    elif n == 2:
+        add([viable[0], viable[1]])
+    else:
+        add(viable)
 
-    # Diverse 2-expiration calendars/diagonals/double-diagonals across front, mid, and far back legs
-    n = len(viable)
-    for i in range(min(4, n)):
-        f = viable[i]
-        # Pick near back, mid back, and far back
-        backs = [b for b in viable[i + 1 :] if dte[b] >= dte[f] + 2.0]
-        if backs:
-            picks = [backs[0]]
-            if len(backs) >= 3:
-                picks.append(backs[len(backs) // 2])
-            if len(backs) >= 2:
-                picks.append(backs[-1])
-            for b in picks:
-                add([f, b])
-
-    # 3-expiration windows (triple calendars / flyagonals / term bridges)
-    if n >= 3:
-        add([viable[0], viable[n // 2], viable[-1]])
-        if n >= 5:
-            add([viable[0], viable[2], viable[-1]])
-            add([viable[1], viable[(n + 1) // 2], viable[-1]])
-
-    singles = [w for w in windows if len(w) == 1]
-    multi = [w for w in windows if len(w) > 1]
-    return (singles[:2] + multi[:10] + singles[2:] + multi[10:])[:16]
+    return windows
 
 
 def _build_pool(
     by_exp: Dict[str, List[OptionContract]],
     window: List[str],
-    spot: float,
-    curve: ForwardCurve,
-    per_side: int,
 ) -> List[OptionContract]:
+    """Dense call + put strike pool around ATM across every expiration in the window."""
     pool: List[OptionContract] = []
-    # Tighter per-side cap on 3-exp windows so HiGHS stays fast & crisp
-    eff_per_side = max(7, per_side - 3) if len(window) >= 3 else per_side
+    seen: set = set()
     for e in window:
-        opts = by_exp[e]
-        info = curve.by_exp.get(e)
-        sig = info.atm_iv if (info is not None and info.atm_iv > 0) else 0.2
-        T = max(opts[0].dte, 0.5) / 365.0
-        half = float(min(0.35, max(0.06, 3.0 * sig * math.sqrt(T))))
-        for right in ("C", "P"):
-            side = sorted(
-                (
-                    c
-                    for c in opts
-                    if c.right == right
-                    and c.bid > 0.0
-                    and c.ask >= c.bid
-                    and c.ask > 0.0
-                    and c.oi >= 50
-                    and not (c.ask - c.bid > 0.05 and (c.ask - c.bid) / max(c.mid, 0.05) > 0.22)
-                    and abs(c.strike / spot - 1.0) <= half
-                ),
-                key=lambda c: c.strike,
-            )
-            if len(side) > eff_per_side:
-                atm_i = min(range(len(side)), key=lambda i: abs(side[i].strike - spot))
-                idx = set(
-                    np.unique(np.round(np.linspace(0, len(side) - 1, eff_per_side)).astype(int)).tolist()
-                )
-                idx.add(atm_i)
-                side = [side[i] for i in sorted(idx)]
-            pool.extend(side)
+        opts = [
+            c
+            for c in by_exp[e]
+            if c.bid > 0.0
+            and c.ask >= c.bid
+            and c.oi >= 50
+            and not (c.ask - c.bid > 0.05 and (c.ask - c.bid) / max(c.mid, 0.05) > 0.22)
+        ]
+        for right, tds in (("C", _CALL_DELTAS), ("P", _PUT_DELTAS)):
+            side = [c for c in opts if c.right == right]
+            if not side:
+                continue
+            for td in tds:
+                best = min(side, key=lambda c: abs(c.delta - td))
+                if best.symbol not in seen:
+                    seen.add(best.symbol)
+                    pool.append(best)
     return pool
 
 
@@ -442,7 +404,7 @@ def _unit_columns(
 
 
 # =============================================================================
-# 3. THE DUAL-SURFACE BAND-FIRST MILP
+# 3. FREE-FORM MULTI-EXPIRATION TWO-SIDED MILP
 # =============================================================================
 
 def _status_str(code: int) -> str:
@@ -462,11 +424,10 @@ def search_milp_structures(
     diagnostics: Optional[dict] = None,
     min_band_sigma: float = 1.0,
     rank_mode: str = "balanced",
-    time_budget_sec: float = 24.0,
-    per_solve_sec: float = 1.6,
+    time_budget_sec: float = 18.0,
+    per_solve_sec: float = 0.85,
     mip_gap: float = 0.04,
     sigma_ladder: Sequence[float] = SIGMA_LADDER,
-    per_side_strikes: int = 11,
 ) -> List[dict]:
     exps = list(by_exp.keys())
     if not exps:
@@ -475,31 +436,30 @@ def search_milp_structures(
     t_start = time.perf_counter()
     deadline = t_start + float(time_budget_sec)
     q_max = max(1, min(10, int(max_leg_qty)))
-    use_iv_rows = robust_policy != "long_vol_convexity"
     enforce_dual_surface = abs(beta) > 1e-6
     windows = _select_windows(exps, by_exp, hold_days)
 
-    def solve_window(win: List[str]) -> dict:
-        """Self-contained (thread-safe) solve of one expiry window; returns local telemetry."""
-        diag = new_search_diagnostics()
-        proposals: List[Tuple[str, str, List[Tuple[OptionContract, int]]]] = []
-        out = {"diag": diag, "proposals": proposals}
-        if time.perf_counter() > deadline:
-            diag["milp_summary"]["budget_exhausted"] = True
-            return out
+    proposals: List[Tuple[str, str, List[Tuple[OptionContract, int]]]] = []
+    seen_sigs: set = set()
 
-        pool = _build_pool(by_exp, win, spot, curve, per_side_strikes)
+    for win in windows:
+        if time.perf_counter() > deadline:
+            if diagnostics is not None:
+                diagnostics["milp_summary"]["budget_exhausted"] = True
+            break
+
+        pool = _build_pool(by_exp, win)
         N = len(pool)
-        if N < 4:
-            return out
+        if N < 6:
+            continue
 
         front_exp = win[0]
         front_cs = [c for c in pool if c.expiration == front_exp]
         if not front_cs:
-            return out
+            continue
         front_c = min(front_cs, key=lambda c: abs(c.strike - spot))
         front_dte = front_c.dte
-        eval_days = min(max(hold_days, 0.05), front_dte)
+        eval_days = min(max(hold_days, 0.25), front_dte)
         info_f = curve.by_exp.get(front_exp)
         front_atm = (
             info_f.atm_iv
@@ -510,84 +470,56 @@ def search_milp_structures(
 
         sigma_ref, rn_drift = resolve_reference_atm_iv_and_drift([(front_c, 1)], spot, curve, eval_days)
         sigma_phys = float(min(1.5, max(0.04, sigma_ref * max(0.25, rv_iv_ratio))))
+        T_eval = max(eval_days, 0.05) / 365.0
+        sd_eval = spot * sigma_ref * math.sqrt(T_eval)
 
-        # Rolling time horizons: profit band must hold at BOTH t/2 and t
-        horizons: List[float] = [eval_days]
-        if eval_days >= 0.2:
-            horizons.insert(0, eval_days * 0.5)
-        sd_of = lambda h: spot * sigma_ref * math.sqrt(max(h, 0.05) / 365.0)  # noqa: E731
+        S_all = np.maximum(0.5, spot + U_ALL * sd_eval)
+        K = len(S_all)
 
-        def spots(u: np.ndarray, h: float) -> np.ndarray:
-            return np.maximum(0.5, spot + u * sd_of(h))
+        h_half = max(eval_days * 0.5, 0.05)
+        sd_half = spot * sigma_ref * math.sqrt(h_half / 365.0)
+        S_half = np.maximum(0.5, spot + _U_HALF * sd_half)
+        Kh = len(S_half)
 
-        # ---- Precompute exact linear scenario columns (dual-surface: beta & beta=0) -------
-        band_cache_beta: Dict[float, Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
-        band_cache_b0: Dict[float, Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
-        tail_rows_buy: List[np.ndarray] = []
-        tail_rows_sell: List[np.ndarray] = []
+        # Exact single-leg columns for realistic beta & flat-IV beta=0
+        Mb_r, Ms_r = _unit_columns(pool, spot, curve, S_all, eval_days, beta, front_ref)
+        if enforce_dual_surface:
+            Mb_0, Ms_0 = _unit_columns(pool, spot, curve, S_all, eval_days, 0.0, front_ref)
+        else:
+            Mb_0, Ms_0 = Mb_r, Ms_r
+        Mb_h, Ms_h = _unit_columns(pool, spot, curve, S_half, h_half, beta, front_ref)
 
-        for h in horizons:
-            S_h = spots(U_ALL, h)
-            mb, ms = _unit_columns(pool, spot, curve, S_h, h, beta, front_ref)
-            band_cache_beta[h] = (U_ALL, mb, ms)
-            tail_rows_buy.append(mb)
-            tail_rows_sell.append(ms)
-            if enforce_dual_surface:
-                mb0, ms0 = _unit_columns(pool, spot, curve, S_h, h, 0.0, front_ref)
-                band_cache_b0[h] = (U_ALL, mb0, ms0)
-                tail_rows_buy.append(mb0)
-                tail_rows_sell.append(ms0)
-
-        if front_dte > eval_days + 1e-6:
-            S_x = spots(U_ALL, eval_days)
-            mb, ms = _unit_columns(pool, spot, curve, S_x, front_dte, beta, front_ref)
-            tail_rows_buy.append(mb)
-            tail_rows_sell.append(ms)
-            if enforce_dual_surface:
-                mb0, ms0 = _unit_columns(pool, spot, curve, S_x, front_dte, 0.0, front_ref)
-                tail_rows_buy.append(mb0)
-                tail_rows_sell.append(ms0)
-
-        tail_buy = np.vstack(tail_rows_buy)
-        tail_sell = np.vstack(tail_rows_sell)
-
-        # EV columns (physical measure, final horizon)
-        S_ev = spots(_U_EV, eval_days)
-        ev_mb, ev_ms = _unit_columns(pool, spot, curve, S_ev, eval_days, beta, front_ref)
-        T_e = max(eval_days, 0.05) / 365.0
-        zz = (np.log(S_ev / spot) - (rn_drift - 0.5 * sigma_phys**2) * T_e) / (
-            sigma_phys * math.sqrt(T_e)
+        # Arbitrage-free beta=0 EV so solver NEVER games spot-vol beta
+        zz = (np.log(S_all / spot) - (rn_drift - 0.5 * sigma_phys**2) * T_eval) / (
+            sigma_phys * math.sqrt(T_eval)
         )
-        pw = norm_pdf(zz) / S_ev
+        pw = norm_pdf(zz) / S_all
         pw = pw / np.sum(pw)
-        ev_buy = pw @ ev_mb
-        ev_sell = pw @ ev_ms
+        ev_b = pw @ Mb_0
+        ev_s = pw @ Ms_0
 
-        iv_blocks: List[Tuple[np.ndarray, np.ndarray]] = []
-        if use_iv_rows:
-            S_iv = spots(_U_IV, eval_days)
-            for sh in (+IV_SHOCK, -IV_SHOCK):
-                mb, ms = _unit_columns(pool, spot, curve, S_iv, eval_days, beta, front_ref, iv_shift=sh)
-                iv_blocks.append((mb, ms))
-        K_iv = sum(b[0].shape[0] for b in iv_blocks)
+        S_iv = np.array([max(0.5, spot - sd_eval), spot, spot + sd_eval], dtype=float)
+        Mb_up, Ms_up = _unit_columns(pool, spot, curve, S_iv, eval_days, 0.0, front_ref, iv_shift=+IV_SHOCK)
+        Mb_dn, Ms_dn = _unit_columns(pool, spot, curve, S_iv, eval_days, 0.0, front_ref, iv_shift=-IV_SHOCK)
 
-        # ---- Variable layout -------------------------------------------------------------
+        # Variables: qp(N), qm(N), zb(N), zs(N), t(1), L(1), u_h(Kh), u_iv(6)
+        nv = 4 * N + 2 + Kh + 6
         iqp, iqm = slice(0, N), slice(N, 2 * N)
         izb, izs = slice(2 * N, 3 * N), slice(3 * N, 4 * N)
         it, iL = 4 * N, 4 * N + 1
-        iu = slice(4 * N + 2, 4 * N + 2 + K_iv)
-        nv = 4 * N + 2 + K_iv
+        iuh = slice(4 * N + 2, 4 * N + 2 + Kh)
+        iuiv = slice(4 * N + 2 + Kh, nv)
 
         integrality = np.zeros(nv)
         integrality[: 4 * N] = 1
         lb = np.zeros(nv)
         ub = np.full(nv, np.inf)
-        ub[iqp] = q_max
-        ub[iqm] = q_max
+        ub[iqp] = float(q_max)
+        ub[iqm] = float(q_max)
         ub[izb] = 1.0
         ub[izs] = 1.0
         lb[it] = MIN_MARGIN_USD
-        ub[iL] = max_cap if max_cap > 0 else 2.5e4
+        ub[iL] = max_cap if max_cap > 0 else 8000.0
 
         base_rows: List[np.ndarray] = []
         base_lb: List[float] = []
@@ -598,7 +530,7 @@ def search_milp_structures(
             base_lb.append(lo)
             base_ub.append(hi)
 
-        # 1. Mutual exclusion & support indicators
+        # 1. Exact mutual exclusion & active-leg indicators
         for i in range(N):
             r = np.zeros(nv); r[i] = 1.0; r[2 * N + i] = -float(q_max); add_row(r, -np.inf, 0.0)
             r = np.zeros(nv); r[i] = 1.0; r[2 * N + i] = -1.0; add_row(r, 0.0, np.inf)
@@ -606,22 +538,25 @@ def search_milp_structures(
             r = np.zeros(nv); r[N + i] = 1.0; r[3 * N + i] = -1.0; add_row(r, 0.0, np.inf)
             r = np.zeros(nv); r[2 * N + i] = 1.0; r[3 * N + i] = 1.0; add_row(r, -np.inf, 1.0)
 
-        # 2. Leg count bounds: 2..MAX_LEGS, at least 1 long & 1 short
-        r = np.zeros(nv); r[izb] = 1.0; r[izs] = 1.0; add_row(r, 2.0, float(MAX_LEGS))
+        # 2. Free-form 3..8 legs, at least 1 long & 1 short
+        r = np.zeros(nv); r[izb] = 1.0; r[izs] = 1.0; add_row(r, 3.0, float(MAX_LEGS))
         r = np.zeros(nv); r[izb] = 1.0; add_row(r, 1.0, np.inf)
         r = np.zeros(nv); r[izs] = 1.0; add_row(r, 1.0, np.inf)
 
-        # 3. Every expiry in this window must be active
-        for e in win:
-            r = np.zeros(nv)
+        # 3. Genuine multi-expiration structure when window has >= 2 expiries (front short + back long)
+        if len(win) >= 2:
+            rf_s = np.zeros(nv)
+            rb_l = np.zeros(nv)
             for i, c in enumerate(pool):
-                if c.expiration == e:
-                    r[2 * N + i] = 1.0
-                    r[3 * N + i] = 1.0
-            add_row(r, 1.0, np.inf)
+                if c.expiration == front_exp:
+                    rf_s[3 * N + i] = 1.0
+                else:
+                    rb_l[2 * N + i] = 1.0
+            add_row(rf_s, 1.0, np.inf)
+            add_row(rb_l, 1.0, np.inf)
 
-        # 4. Per-expiry cumulative defined-risk coverage
-        for e in win:
+        # 4. Per-expiry cumulative defined risk + cap excess net longs at <= 2/side (clean realistic wings)
+        for idx_e, e in enumerate(win):
             rc = np.zeros(nv)
             rp = np.zeros(nv)
             for i, c in enumerate(pool):
@@ -629,10 +564,10 @@ def search_milp_structures(
                     tgt = rc if c.right == "C" else rp
                     tgt[i] = 1.0
                     tgt[N + i] = -1.0
-            add_row(rc, 0.0, np.inf)
-            add_row(rp, 0.0, np.inf)
+            add_row(rc, 0.0, 2.0 if idx_e == 0 else np.inf)
+            add_row(rp, 0.0, 2.0 if idx_e == 0 else np.inf)
 
-        # 5. Delta neutrality (in shares) & bounded net debit when max_cap > 0
+        # 5. Neutral delta envelope (+-10 shares) & optional max_cap debit bound
         rd = np.zeros(nv)
         for i, c in enumerate(pool):
             rd[i], rd[N + i] = c.delta * 100.0, -c.delta * 100.0
@@ -645,124 +580,123 @@ def search_milp_structures(
                 r_deb[N + i] = -c.mid * 100.0
             add_row(r_deb, -np.inf, max_cap)
 
-        # 6. Tail / worst-loss rows across all horizons & front expiry (dual surface)
-        for k in range(tail_buy.shape[0]):
-            r = np.zeros(nv)
-            r[iqp] = tail_buy[k]
-            r[iqm] = tail_sell[k]
-            r[iL] = 1.0
-            add_row(r, 0.0, np.inf)
+        # 6. Worst-loss tail epigraph across BOTH surfaces
+        for k in range(K):
+            r1 = np.zeros(nv); r1[iqp] = Mb_r[k]; r1[iqm] = Ms_r[k]; r1[iL] = 1.0; add_row(r1, 0.0, np.inf)
+            if enforce_dual_surface:
+                r2 = np.zeros(nv); r2[iqp] = Mb_0[k]; r2[iqm] = Ms_0[k]; r2[iL] = 1.0; add_row(r2, 0.0, np.inf)
 
-        # 7. Soft IV-shock shortfall rows (+3% & -3% IV across core band)
-        if K_iv > 0:
-            row0 = 0
-            for mb, ms in iv_blocks:
-                for k in range(mb.shape[0]):
-                    r = np.zeros(nv)
-                    r[iqp] = mb[k]
-                    r[iqm] = ms[k]
-                    r[4 * N + 2 + row0 + k] = 1.0
-                    add_row(r, 0.0, np.inf)
-                row0 += mb.shape[0]
+        # 7. Soft rolling half-hold shortfall rows (rewards green at t/2 without killing multi-exp combos)
+        for k in range(Kh):
+            r = np.zeros(nv); r[iqp] = Mb_h[k]; r[iqm] = Ms_h[k]; r[4 * N + 2 + k] = 1.0; add_row(r, 0.0, np.inf)
+
+        # 8. Soft +-3% IV-shock shortfall rows around ATM and +-1 sigma
+        for idx_s, (Mbv, Msv) in enumerate(((Mb_up, Ms_up), (Mb_dn, Ms_dn))):
+            for j in range(3):
+                r = np.zeros(nv)
+                r[iqp] = Mbv[j]
+                r[iqm] = Msv[j]
+                r[4 * N + 2 + Kh + idx_s * 3 + j] = 1.0
+                add_row(r, 0.0, np.inf)
 
         A_base = np.vstack(base_rows)
         lb_base = np.array(base_lb)
         ub_base = np.array(base_ub)
 
         win_label = "+".join(f"{by_exp[e][0].dte:.0f}d" for e in win)
-        diag["windows"].append({"window": win_label, "pool": N, "eval_days": round(eval_days, 3)})
+        if diagnostics is not None:
+            diagnostics["windows"].append({"window": win_label, "pool": N, "eval_days": round(eval_days, 3)})
 
-        # ---- Descending sigma ladder ------------------------------------------------------
+        # ---- Descend two-sided sigma ladder until widest feasible +-z sigma band is found ----
         prior_supports: List[List[int]] = []
-        feasible_levels = 0
+        iv_weight_mult = 0.25 if robust_policy == "long_vol_convexity" else 1.0
+
         for z in sigma_ladder:
             if time.perf_counter() > deadline:
-                diag["milp_summary"]["budget_exhausted"] = True
+                if diagnostics is not None:
+                    diagnostics["milp_summary"]["budget_exhausted"] = True
                 break
 
-            band_rows: List[np.ndarray] = []
-            for h in horizons:
-                caches = [band_cache_beta[h]]
+            sel = np.where(np.abs(U_ALL) <= z + 1e-9)[0]
+            brows: List[np.ndarray] = []
+            for k in sel:
+                r1 = np.zeros(nv); r1[iqp] = Mb_r[k]; r1[iqm] = Ms_r[k]; r1[it] = -1.0; brows.append(r1)
                 if enforce_dual_surface:
-                    caches.append(band_cache_b0[h])
-                for u_h, mb, ms in caches:
-                    sel = np.where(np.abs(u_h) <= z + 1e-9)[0]
-                    for k in sel:
-                        r = np.zeros(nv)
-                        r[iqp] = mb[k]
-                        r[iqm] = ms[k]
-                        r[it] = -1.0
-                        band_rows.append(r)
+                    r2 = np.zeros(nv); r2[iqp] = Mb_0[k]; r2[iqm] = Ms_0[k]; r2[it] = -1.0; brows.append(r2)
 
-            A_full = np.vstack([A_base, np.vstack(band_rows)])
-            lb_full = np.concatenate([lb_base, np.zeros(len(band_rows))])
-            ub_full = np.concatenate([ub_base, np.full(len(band_rows), np.inf)])
+            A_band = np.vstack([A_base, np.vstack(brows)])
+            lb_band = np.concatenate([lb_base, np.zeros(len(brows))])
+            ub_band = np.concatenate([ub_base, np.full(len(brows), np.inf)])
 
-            def objective(kind: str) -> np.ndarray:
-                c_obj = np.zeros(nv)
-                c_obj[izb] = 1.0
-                c_obj[izs] = 1.0
-                c_obj[iu] = 0.6
-                if kind == "floor":
-                    c_obj[it] = -1.0
-                    c_obj[iL] = 0.25
-                elif kind == "ev":
-                    c_obj[iqp] = -ev_buy
-                    c_obj[iqm] = -ev_sell
-                    c_obj[it] = -0.15
-                    c_obj[iL] = 0.12
-                else:  # blend
-                    c_obj[iqp] = -0.55 * ev_buy
-                    c_obj[iqm] = -0.55 * ev_sell
-                    c_obj[it] = -0.50
-                    c_obj[iL] = 0.20
-                return c_obj
-
-            z_feasible = False
-            kinds = ("floor", "ev", "blend") if feasible_levels == 0 else ("floor", "ev")
-            for kind in kinds:
+            profiles = [
+                ("Wide-Tent", 0.45, 1.0, 0.9, 0.5 * iv_weight_mult, 0.15, False),
+                ("High-EV", 1.60, 0.2, 0.6, 0.5 * iv_weight_mult, 0.12, False),
+                ("3Exp-Hybrid", 0.85, 0.6, 1.2, 1.0 * iv_weight_mult, 0.15, len(win) >= 3),
+            ]
+            hit_z = False
+            for prof_name, w_ev, w_t, w_h, w_iv, w_L, force_3e in profiles:
                 if time.perf_counter() > deadline:
                     break
-                if kind != "floor" and not z_feasible:
+                if prof_name != "Wide-Tent" and not hit_z:
                     break
-                variants = [None]
-                if kind == "ev" and prior_supports and feasible_levels == 0:
-                    variants.append("diverse")
-                for var in variants:
-                    A_use, lb_use, ub_use = A_full, lb_full, ub_full
-                    if var == "diverse":
-                        extra = []
-                        for sup in prior_supports[-2:]:
-                            r = np.zeros(nv)
-                            for i in sup:
+
+                co = np.zeros(nv)
+                co[iqp] = -w_ev * ev_b
+                co[iqm] = -w_ev * ev_s
+                co[it] = -w_t
+                co[iL] = w_L
+                co[iuh] = w_h / Kh
+                co[iuiv] = w_iv
+                co[izb] = 0.8
+                co[izs] = 0.8
+
+                ex_r: List[np.ndarray] = []
+                ex_l: List[float] = []
+                ex_u: List[float] = []
+                if force_3e:
+                    for ek in win:
+                        r = np.zeros(nv)
+                        for i, c in enumerate(pool):
+                            if c.expiration == ek:
                                 r[2 * N + i] = 1.0
                                 r[3 * N + i] = 1.0
-                            extra.append(r)
-                        A_use = np.vstack([A_full, np.vstack(extra)])
-                        lb_use = np.concatenate([lb_full, np.full(len(extra), -np.inf)])
-                        ub_use = np.concatenate(
-                            [ub_full, [float(max(1, len(sup) - 1)) for sup in prior_supports[-2:]]]
-                        )
-                    t0 = time.perf_counter()
-                    rem_budget = max(0.2, min(float(per_solve_sec), deadline - t0))
-                    sol = milp(
-                        c=objective(kind),
-                        integrality=integrality,
-                        bounds=Bounds(lb, ub),
-                        constraints=LinearConstraint(A_use, lb_use, ub_use),
-                        options={
-                            "time_limit": rem_budget,
-                            "mip_rel_gap": float(mip_gap),
-                            "presolve": True,
-                            "disp": False,
-                        },
-                    )
-                    status_code = int(getattr(sol, "status", -1))
-                    status = _status_str(status_code)
-                    raw_gap = getattr(sol, "mip_gap", None)
-                    gap = float(raw_gap) if raw_gap is not None and math.isfinite(float(raw_gap)) else None
-                    has_x = sol.x is not None
-                    ms_ = diag["milp_summary"]
+                        ex_r.append(r); ex_l.append(1.0); ex_u.append(np.inf)
+                for sup in prior_supports[-2:]:
+                    r = np.zeros(nv)
+                    for idx in sup:
+                        r[2 * N + idx] = 1.0
+                        r[3 * N + idx] = 1.0
+                    ex_r.append(r); ex_l.append(-np.inf); ex_u.append(float(max(1, len(sup) - 2)))
+
+                if ex_r:
+                    Au = np.vstack([A_band, np.vstack(ex_r)])
+                    lbu = np.concatenate([lb_band, ex_l])
+                    ubu = np.concatenate([ub_band, ex_u])
+                else:
+                    Au, lbu, ubu = A_band, lb_band, ub_band
+
+                t0 = time.perf_counter()
+                rem_budget = max(0.25, min(float(per_solve_sec), deadline - t0))
+                sol = milp(
+                    c=co,
+                    integrality=integrality,
+                    bounds=Bounds(lb, ub),
+                    constraints=LinearConstraint(Au, lbu, ubu),
+                    options={
+                        "time_limit": rem_budget,
+                        "mip_rel_gap": float(mip_gap),
+                        "presolve": True,
+                        "disp": False,
+                    },
+                )
+                status_code = int(getattr(sol, "status", -1))
+                status = _status_str(status_code)
+                raw_gap = getattr(sol, "mip_gap", None)
+                gap = float(raw_gap) if raw_gap is not None and math.isfinite(float(raw_gap)) else None
+                has_x = sol.x is not None
+
+                if diagnostics is not None:
+                    ms_ = diagnostics["milp_summary"]
                     ms_["runs"] += 1
                     if status == "OPTIMAL":
                         ms_["optimal"] += 1
@@ -775,63 +709,49 @@ def search_milp_structures(
                         ms_["max_mip_gap"] = round(max(gap, ms_["max_mip_gap"] or 0.0), 5)
                     if has_x:
                         ms_["accepted"] += 1
-                    diag["milp_status"].append(
+                    diagnostics["milp_status"].append(
                         {
                             "window": win_label,
                             "sigma": z,
-                            "objective": kind if var is None else f"{kind}-alt",
+                            "objective": prof_name,
                             "status": status,
                             "mip_gap": round(gap, 5) if gap is not None else None,
                             "solve_ms": round((time.perf_counter() - t0) * 1000.0, 1),
                             "accepted": bool(has_x),
                         }
                     )
-                    if var is None and kind == "floor":
-                        z_feasible = has_x
-                        _zb = diag["band_feasibility"].setdefault(f"{z:g}", {"solves": 0, "feasible": 0})
-                        _zb["solves"] += 1
-                        _zb["feasible"] += 1 if has_x else 0
-                    if not has_x:
-                        continue
+                    if prof_name == "Wide-Tent":
+                        zb = diagnostics["band_feasibility"].setdefault(f"{z:g}", {"solves": 0, "feasible": 0})
+                        zb["solves"] += 1
+                        zb["feasible"] += 1 if has_x else 0
 
-                    qp = np.round(sol.x[iqp]).astype(int)
-                    qm = np.round(sol.x[iqm]).astype(int)
-                    net = qp - qm
-                    active = [i for i in range(N) if net[i] != 0]
-                    legs = merge_legs([(pool[i], int(net[i])) for i in active])
-                    if len(legs) < 2:
-                        continue
-                    prior_supports.append(active)
-                    diag["candidates_generated"] += 1
-                    n_e = len({c.expiration for c, _ in legs})
-                    dtes_u = "/".join(f"{int(round(d))}d" for d in sorted({c.dte for c, _ in legs}))
-                    proposals.append((f"MILP {n_e}-Exp ±{z:g}σ {kind} ({dtes_u})", "milp", legs))
-            if z_feasible:
-                feasible_levels += 1
-                if feasible_levels >= 2:
-                    break
-        return out
+                if not has_x:
+                    continue
+                hit_z = True
 
-    workers = max(1, min(len(windows), (os.cpu_count() or 2)))
-    results: List[dict] = []
-    with ThreadPoolExecutor(max_workers=workers) as ex:
-        for r in ex.map(solve_window, windows):
-            results.append(r)
+                qp = np.round(sol.x[iqp]).astype(int)
+                qm = np.round(sol.x[iqm]).astype(int)
+                net = qp - qm
+                active = [i for i in range(N) if net[i] != 0]
+                legs = merge_legs([(pool[i], int(net[i])) for i in active])
+                if len(legs) < 2:
+                    continue
+                prior_supports.append(active)
+                if diagnostics is not None:
+                    diagnostics["candidates_generated"] += 1
+                sig = canonical_legs_signature(legs)
+                if sig in seen_sigs:
+                    _bump_reason(diagnostics, "rejected_by_reason", "duplicate")
+                    continue
+                seen_sigs.add(sig)
+                n_e = len({c.expiration for c, _ in legs})
+                dtes_u = "/".join(f"{int(round(d))}d" for d in sorted({c.dte for c, _ in legs}))
+                proposals.append((f"MILP {n_e}-Exp ±{z:g}σ {prof_name} ({dtes_u})", "milp", legs))
 
-    proposals: List[Tuple[str, str, List[Tuple[OptionContract, int]]]] = []
-    seen_sigs: set = set()
-    if diagnostics is not None:
-        _merge_diagnostics(diagnostics, [r["diag"] for r in results])
-    for r in results:
-        for name, family, legs in r["proposals"]:
-            sig = canonical_legs_signature(legs)
-            if sig in seen_sigs:
-                _bump_reason(diagnostics, "rejected_by_reason", "duplicate")
-                continue
-            seen_sigs.add(sig)
-            proposals.append((name, family, legs))
+            if hit_z:
+                break
 
-    # ---- Stage 2: canonical nonlinear re-pricing ------------------------------------------
+    # ---- Stage 2: canonical nonlinear re-pricing ----
     evaluated: Dict[Tuple[Tuple[str, int], ...], dict] = {}
     for name, family, legs in proposals:
         res = evaluate_candidate(
@@ -853,6 +773,7 @@ def search_milp_structures(
             continue
         enrich_and_classify_candidate(res, min_band_sigma=min_band_sigma)
         evaluated[canonical_legs_signature(legs)] = res
+
     return rank_candidates(list(evaluated.values()), sort_mode=rank_mode)
 
 
@@ -874,9 +795,9 @@ def run_discovery_scan(
     min_band_sigma: float = 1.0,
     max_results: int = 36,
     qualified_only: bool = False,
-    time_budget_sec: float = 24.0,
+    time_budget_sec: float = 18.0,
 ) -> Tuple[List[dict], dict]:
-    """Runs the dual-surface band-first MILP engine; returns `(ranked_candidates, coverage_stats)`."""
+    """Runs the free-form multi-expiration dual-surface MILP engine; returns `(ranked, stats)`."""
     diagnostics = new_search_diagnostics(expirations_loaded=len(by_exp))
     results = search_milp_structures(
         by_exp,
