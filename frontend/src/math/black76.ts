@@ -1898,9 +1898,12 @@ export function computeCapitalBreakdown(
     ...callRes.sameByExp.keys(),
     ...putRes.sameByExp.keys(),
   ]);
+  const sameExpCollateralMap = new Map<string, number>();
   let spreadCollateral = callRes.crossPenalty + putRes.crossPenalty;
   for (const ek of allExpKeys) {
-    spreadCollateral += Math.max(callRes.sameByExp.get(ek) ?? 0.0, putRes.sameByExp.get(ek) ?? 0.0);
+    const expColl = Math.max(callRes.sameByExp.get(ek) ?? 0.0, putRes.sameByExp.get(ek) ?? 0.0);
+    sameExpCollateralMap.set(ek, expColl);
+    spreadCollateral += expColl;
   }
 
   // Stress grid matching Python `compute_capital_breakdown` (including leg strikes)
@@ -1934,27 +1937,12 @@ export function computeCapitalBreakdown(
   for (let idxE = 0; idxE < expDtePairs.length; idxE++) {
     const evalDte = expDtePairs[idxE].dte;
 
-    // Cumulative worst intrinsic liability from strictly earlier expirations
+    // Cumulative worst same-expiry settlement liability from strictly earlier expirations.
+    // Front shorts paired with surviving back longs (calendars/diagonals) are hedged at idxE=0
+    // and bounded by crossPenalty; they cannot settle unhedged at 2.5*spot.
     let priorExpiredLiability = 0.0;
     for (let pIdx = 0; pIdx < idxE; pIdx++) {
-      const pItem = expDtePairs[pIdx];
-      const priorLegs = active.filter(
-        (l) => l.expiration === pItem.exp && Math.abs(l.dte - pItem.dte) < 1e-6
-      );
-      if (priorLegs.length === 0) continue;
-      let minPriorPayoff = Infinity;
-      for (let gi = 0; gi < stressGrid.length; gi++) {
-        const sp = stressGrid[gi];
-        let pay = 0.0;
-        for (const pl of priorLegs) {
-          const intr = pl.right === 'C' ? Math.max(sp - pl.strike, 0.0) : Math.max(pl.strike - sp, 0.0);
-          pay += pl.qty * intr * 100.0;
-        }
-        if (pay < minPriorPayoff) minPriorPayoff = pay;
-      }
-      if (minPriorPayoff < 0.0) {
-        priorExpiredLiability += -minPriorPayoff;
-      }
+      priorExpiredLiability += sameExpCollateralMap.get(expDtePairs[pIdx].exp) ?? 0.0;
     }
 
     let minValBase = Infinity;

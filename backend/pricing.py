@@ -1241,20 +1241,12 @@ def compute_capital_breakdown(
     worst_loss_crush = 0.0
 
     for idx_e, (eval_dte, _eval_exp) in enumerate(distinct_exps):
-        # Cumulative worst intrinsic settlement liability from strictly earlier expirations
-        prior_expired_liability = 0.0
-        for p_dte, p_exp in distinct_exps[:idx_e]:
-            prior_legs = [(c, q) for c, q in active if c.expiration == p_exp and abs(c.dte - p_dte) < 1e-6]
-            if not prior_legs:
-                continue
-            # Worst intrinsic payoff of these already-expired legs (negative = cash outflow at their expiry)
-            payoff_prior = np.zeros_like(S_grid)
-            for pc, pq in prior_legs:
-                intr = np.maximum(S_grid - pc.strike, 0.0) if pc.right == "C" else np.maximum(pc.strike - S_grid, 0.0)
-                payoff_prior += pq * intr * 100.0
-            min_prior_payoff = float(np.min(payoff_prior))
-            if min_prior_payoff < 0.0:
-                prior_expired_liability += -min_prior_payoff
+        # Cumulative worst same-expiry settlement liability from strictly earlier expirations.
+        # Front shorts paired with surviving back longs (calendars/diagonals) are already hedged
+        # at idx_e=0 and bounded by call_cross + put_cross; they cannot settle unhedged at 2.5*spot.
+        prior_expired_liability = sum(
+            same_exp_collateral_map.get(p_exp, 0.0) for _, p_exp in distinct_exps[:idx_e]
+        )
 
         val_base = np.zeros_like(S_grid)
         val_crush = np.zeros_like(S_grid)

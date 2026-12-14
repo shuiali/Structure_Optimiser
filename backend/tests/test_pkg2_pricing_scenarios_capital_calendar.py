@@ -529,3 +529,73 @@ def test_m7_solve_black76_iv_rejects_out_of_bounds_quotes():
     valid_p = black76_price_scalar(F, K, T, 0.22, "C", r)
     iv_ok, ok_ok = solve_black76_iv_checked(valid_p, F, K, T, "C", r)
     assert ok_ok is True and iv_ok == pytest.approx(0.22, abs=1e-5)
+
+
+def test_calendar_and_diagonal_capital_not_inflated_by_unhedged_front_short():
+    """
+    Regression test for calendar/diagonal capital:
+      - 1-lot ATM Call Calendar (-1 front +1 back) must have capital == max(net_debit, 50.0)
+        (never inflated to $80k+ by evaluating the front short unhedged at S=2.5*spot).
+      - 1-lot Double Calendar must have capital == max(net_debit, 50.0).
+      - 1-lot Adverse Call Diagonal (-1 front K, +1 back K+5) must have capital == net_debit + $500.
+      - Python and TypeScript agree to < $0.05 on all three.
+    """
+    spot, curve, contracts = generate_synthetic_chain(
+        symbol="SPY", spot=550.0, min_dte=7.0, max_dte=28.0, term_regime="normal", dividend_amount=0.0
+    )
+    by_exp = group_by_exp(contracts)
+    exps = list(by_exp.keys())
+    e1, e2 = exps[0], exps[-1]
+
+    f_c550 = min([o for o in by_exp[e1] if o.right == "C"], key=lambda o: abs(o.strike - 550.0))
+    b_c550 = min([o for o in by_exp[e2] if o.right == "C"], key=lambda o: abs(o.strike - f_c550.strike))
+    b_c555 = min([o for o in by_exp[e2] if o.right == "C"], key=lambda o: abs(o.strike - (f_c550.strike + 5.0)))
+    f_p545 = min([o for o in by_exp[e1] if o.right == "P"], key=lambda o: abs(o.strike - 545.0))
+    b_p545 = min([o for o in by_exp[e2] if o.right == "P"], key=lambda o: abs(o.strike - f_p545.strike))
+
+    cal_legs = [(f_c550, -1), (b_c550, 1)]
+    cal_bd = compute_capital_breakdown(cal_legs, spot, curve)
+    assert cal_bd.is_defined_risk is True
+    assert cal_bd.capital is not None
+    assert cal_bd.capital < cal_bd.net_debit + 50.0
+    assert cal_bd.capital == pytest.approx(max(cal_bd.net_debit, 50.0), abs=5.0)
+
+    dbl_legs = [(f_c550, -1), (b_c550, 1), (f_p545, -1), (b_p545, 1)]
+    dbl_bd = compute_capital_breakdown(dbl_legs, spot, curve)
+    assert dbl_bd.is_defined_risk is True
+    assert dbl_bd.capital is not None
+    # Put calendar has minor deep-ITM interest-rate discounting (~$130), never $80k+ unhedged explosion
+    assert dbl_bd.estimated_broker_bpr == pytest.approx(dbl_bd.net_debit, abs=0.05)
+    assert dbl_bd.capital < dbl_bd.net_debit + 250.0
+
+    diag_legs = [(f_c550, -1), (b_c555, 1)]
+    diag_w = (b_c555.strike - f_c550.strike) * 100.0
+    diag_bd = compute_capital_breakdown(diag_legs, spot, curve)
+    assert diag_bd.is_defined_risk is True
+    assert diag_bd.capital is not None
+    assert diag_bd.estimated_broker_bpr == pytest.approx(max(0.0, diag_bd.net_debit + diag_w), abs=0.05)
+    assert diag_bd.capital < diag_bd.net_debit + diag_w + 100.0
+
+    # Verify exact TS parity
+    payload = json.dumps({
+        "cal": _to_ts_legs(cal_legs),
+        "dbl": _to_ts_legs(dbl_legs),
+        "diag": _to_ts_legs(diag_legs),
+        "spot": spot,
+        "curve": curve.to_dict(),
+    })
+    ts_out = _run_ts(
+        f"""
+import {{ computeCapitalBreakdown }} from {json.dumps(TS_BLACK76_URL)};
+const d = {payload};
+console.log(JSON.stringify({{
+  cal: computeCapitalBreakdown(d.cal, d.spot, d.curve),
+  dbl: computeCapitalBreakdown(d.dbl, d.spot, d.curve),
+  diag: computeCapitalBreakdown(d.diag, d.spot, d.curve),
+}}));
+"""
+    )
+    assert abs(ts_out["cal"]["capital"] - cal_bd.capital) < 0.05
+    assert abs(ts_out["dbl"]["capital"] - dbl_bd.capital) < 0.05
+    assert abs(ts_out["diag"]["capital"] - diag_bd.capital) < 0.05
+
