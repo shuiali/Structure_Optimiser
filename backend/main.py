@@ -27,6 +27,7 @@ from .pricing import (
     OptionContract,
     QuoteHygieneConfig,
     classify_data_source,
+    default_rv_iv_ratio,
     default_spot_vol_beta,
     market_anchor,
 )
@@ -69,7 +70,7 @@ def _resolve_cors_origins() -> List[str]:
     return list(DEFAULT_CORS_ORIGINS)
 
 
-app = FastAPI(title="Option Architect v2.0", version="2.0.0")
+app = FastAPI(title="Option Architect v3.3", version="3.3.0")
 
 
 def _sanitize_json_val(val):
@@ -153,20 +154,20 @@ class ScanRequest(_StrictModel):
     dividend_amount: Optional[float] = Field(default=None, ge=0.0, le=1_000.0)
     client_secret: str = Field(default="", max_length=512)
     refresh_token: str = Field(default="", max_length=2048)
-    min_dte: float = Field(default=0.0, ge=0.0, le=1_825.0)
+    min_dte: float = Field(default=3.0, ge=0.0, le=1_825.0)
     max_dte: float = Field(default=45.0, ge=0.0, le=1_825.0)
     max_capital: float = Field(default=0.0, ge=0.0, le=100_000_000.0)
-    hold_days: float = Field(default=3.0, ge=0.0, le=1_825.0)
+    hold_days: float = Field(default=0.0, ge=0.0, le=1_825.0)  # 0 = Auto Peak-Tent horizon
     spot_vol_beta: Optional[float] = Field(default=None, ge=-10.0, le=10.0)
     rank_mode: Literal["balanced", "buffer", "expectancy"] = "balanced"
-    max_leg_qty: int = Field(default=3, ge=1, le=10)
+    max_leg_qty: int = Field(default=2, ge=1, le=10)
     min_band_sigma: float = Field(default=1.0, ge=0.0, le=6.0)
     allow_fallback: bool = True
     live_only: bool = False
     reject_zero_bid: bool = False
     reject_stale: bool = False
     max_quote_age_sec: float = Field(default=300.0, gt=0.0, le=86_400.0)
-    rv_iv_ratio: float = Field(default=0.90, gt=0.0, le=5.0)
+    rv_iv_ratio: Optional[float] = Field(default=None, gt=0.0, le=5.0)
     robust_policy: Literal["iv_robust", "long_vol_convexity"] = "iv_robust"
     qualified_only: bool = False
 
@@ -356,7 +357,7 @@ async def api_health() -> dict:
     cs, rt = resolve_tt_credentials()
     return {
         "status": "ok",
-        "version": "2.0.0",
+        "version": "3.3.0",
         "has_tastytrade_sdk": HAS_TASTYTRADE,
         "has_env_credentials": bool(cs and rt),
     }
@@ -415,6 +416,8 @@ async def api_scan(req: ScanRequest) -> dict:
 
     by_exp = group_by_exp(contracts)
     beta = req.spot_vol_beta if req.spot_vol_beta is not None else default_spot_vol_beta(sym)
+    rv_iv = req.rv_iv_ratio if req.rv_iv_ratio is not None else default_rv_iv_ratio(sym)
+    hold_arg = req.hold_days if req.hold_days > 0.0 else None
 
     # Offload CPU-bound Stage-1/Stage-2 discovery & MILP solves so event loop stays responsive
     ranked, coverage_stats = await asyncio.to_thread(
@@ -422,10 +425,10 @@ async def api_scan(req: ScanRequest) -> dict:
         by_exp=by_exp,
         spot=spot,
         curve=curve,
-        hold_days=req.hold_days,
+        hold_days=hold_arg,
         beta=beta,
         max_cap=req.max_capital,
-        rv_iv_ratio=req.rv_iv_ratio,
+        rv_iv_ratio=rv_iv,
         robust_policy=req.robust_policy,
         rank_mode=req.rank_mode,
         max_leg_qty=req.max_leg_qty,
@@ -479,7 +482,9 @@ async def api_scan(req: ScanRequest) -> dict:
         "fallback_warning": fallback_warn,
         "spot_vol_beta": beta,
         "spot_vol_beta_default": default_spot_vol_beta(sym),
-        "rv_iv_ratio": req.rv_iv_ratio,
+        "rv_iv_ratio": rv_iv,
+        "rv_iv_ratio_default": default_rv_iv_ratio(sym),
+        "auto_hold": hold_arg is None,
         "robust_policy": req.robust_policy,
         "rank_mode": req.rank_mode,
         "time_anchor": market_anchor().isoformat(),

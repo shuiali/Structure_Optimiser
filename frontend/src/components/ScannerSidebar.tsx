@@ -61,12 +61,20 @@ export const ScannerSidebar: React.FC = () => {
   } = useAppStore();
 
   const [eligibilityFilter, setEligibilityFilter] = useState<'all' | 'qualified' | 'warn'>('all');
+  const [familyFilter, setFamilyFilter] = useState<'all' | 'milp' | 'ic_dual_calendar' | 'desk'>('all');
   const [onlyPareto, setOnlyPareto] = useState(false);
   const [minSigmaFilter, setMinSigmaFilter] = useState<number>(0);
   const [coverageOpen, setCoverageOpen] = useState(false);
 
   const filtered = useMemo(() => {
     let list = filterByEligibility([...candidates], eligibilityFilter);
+    if (familyFilter === 'milp') {
+      list = list.filter((c) => c.family === 'milp');
+    } else if (familyFilter === 'ic_dual_calendar') {
+      list = list.filter((c) => c.family === 'ic_dual_calendar');
+    } else if (familyFilter === 'desk') {
+      list = list.filter((c) => c.family !== 'milp');
+    }
     if (onlyPareto) {
       list = list.filter((c) => Boolean(c.pareto_optimal));
     }
@@ -108,7 +116,7 @@ export const ScannerSidebar: React.FC = () => {
     });
 
     return list;
-  }, [candidates, eligibilityFilter, onlyPareto, minSigmaFilter, rankMode]);
+  }, [candidates, eligibilityFilter, familyFilter, onlyPareto, minSigmaFilter, rankMode]);
 
   if (sidebarCollapsed) {
     return (
@@ -200,8 +208,7 @@ export const ScannerSidebar: React.FC = () => {
           </button>
           {[
             { val: 1.0, label: '≥ ±1σ' },
-            { val: 1.5, label: '≥ ±1.5σ' },
-            { val: 2.0, label: '≥ ±2σ' },
+            { val: 1.4, label: '≥ ±1.4σ' },
           ].map((b) => (
             <button
               key={b.val}
@@ -216,6 +223,30 @@ export const ScannerSidebar: React.FC = () => {
               {b.label}
             </button>
           ))}
+          <button
+            type="button"
+            onClick={() => setFamilyFilter((f) => (f === 'milp' ? 'all' : 'milp'))}
+            className={`px-2 py-0.5 rounded text-[10px] font-medium border transition cursor-pointer ${
+              familyFilter === 'milp'
+                ? 'bg-purple-500/20 text-purple-300 border-purple-500/40'
+                : 'bg-[#090d14] text-[#94a3b8] border-[#1e293b] hover:text-[#f8fafc]'
+            }`}
+          >
+            MILP
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              setFamilyFilter((f) => (f === 'ic_dual_calendar' ? 'all' : 'ic_dual_calendar'))
+            }
+            className={`px-2 py-0.5 rounded text-[10px] font-medium border transition cursor-pointer ${
+              familyFilter === 'ic_dual_calendar'
+                ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                : 'bg-[#090d14] text-[#94a3b8] border-[#1e293b] hover:text-[#f8fafc]'
+            }`}
+          >
+            3E IC+Cal
+          </button>
         </div>
 
         {/* Compact MILP Solver Coverage Bar */}
@@ -390,18 +421,39 @@ export const ScannerSidebar: React.FC = () => {
                   <span className="text-slate-200">${c.capital.toFixed(0)} BPR</span>
                 </div>
 
-                {/* Row 4: Legs + Net Greeks */}
+                {/* Row 4: Legs + Net Greeks + Audit */}
                 <div className="flex items-center justify-between text-[9.5px] font-mono text-slate-400">
                   <span>
                     {c.legs.length}L · {c.num_exps}E · Δ{c.net_delta >= 0 ? '+' : ''}
-                    {c.net_delta.toFixed(1)} · Θ{c.net_theta >= 0 ? '+' : ''}
-                    {c.net_theta.toFixed(0)} · Wν{c.net_wvega >= 0 ? '+' : ''}
-                    {c.net_wvega.toFixed(0)}
+                    {c.net_delta.toFixed(1)} · Vg{(c.net_volga ?? 0) >= 0 ? '+' : ''}
+                    {(c.net_volga ?? 0).toFixed(1)} · Θ{c.net_theta >= 0 ? '+' : ''}
+                    {c.net_theta.toFixed(0)}
                   </span>
                   <span className="text-slate-500">
                     {c.audit?.pass_count ?? 0}/{c.audit?.gates?.length ?? 7} Audit
                   </span>
                 </div>
+
+                {/* Row 5: Auto Exit Plan (25% Profit Target · Peak Tent Horizon · Breakeven Guard) */}
+                {c.exit_plan && (
+                  <div className="flex items-center justify-between text-[9px] font-mono text-slate-400 pt-0.5 border-t border-[#1e293b]/60">
+                    <span
+                      className="text-emerald-300/90"
+                      title="25% Profit Target of core tent peak profit"
+                    >
+                      25% TP +${c.exit_plan.profit_target_25_usd.toFixed(0)}
+                      {c.exit_plan.est_days_to_25pct !== null
+                        ? ` (~${c.exit_plan.est_days_to_25pct.toFixed(1)}d)`
+                        : ''}
+                    </span>
+                    <span
+                      className="text-cyan-300/90"
+                      title="Auto-selected most favorable tent horizon"
+                    >
+                      Peak {c.exit_plan.optimal_hold_days.toFixed(1)}d/{c.exit_plan.front_dte.toFixed(0)}d
+                    </span>
+                  </div>
+                )}
 
                 {/* Optional Rejection / Warning Reasons */}
                 {c.rejection_reasons && c.rejection_reasons.length > 0 && (

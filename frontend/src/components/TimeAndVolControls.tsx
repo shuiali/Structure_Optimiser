@@ -1,6 +1,6 @@
 import React, { useEffect } from 'react';
 import { Clock, Pause, Play, RotateCcw } from 'lucide-react';
-import { defaultSpotVolBeta } from '../math/black76';
+import { defaultRvIvRatio, defaultSpotVolBeta } from '../math/black76';
 import { useAppStore } from '../store/useAppStore';
 
 interface Props {
@@ -86,6 +86,7 @@ export const TimeAndVolControls: React.FC<Props> = ({ frontDte }) => {
   }, [isPlayingTimeLapse, maxMinutes]);
 
   const assetBeta = defaultSpotVolBeta(symbol);
+  const assetRvIv = defaultRvIvRatio(symbol);
 
   return (
     <section
@@ -256,14 +257,14 @@ export const TimeAndVolControls: React.FC<Props> = ({ frontDte }) => {
         </div>
       </div>
 
-      {/* Row 3: Physical Vol Assumption (RV/IV) & Research Policy Mode */}
+      {/* Row 3: Fat-Tailed VRP Physical Vol Assumption (RV/IV) & Research Policy Mode */}
       <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-center pt-1.5 border-t border-[#1e293b]/60 text-[11px]">
         <div className="md:col-span-6 flex items-center gap-2">
           <span
             className="text-[#94a3b8] shrink-0"
-            title="Modelled physical volatility ratio RV/IV used for modelled POP & Physical EV (1.00 = strict RV=IV risk-neutral baseline)"
+            title="Fat-Tailed Skewed Student-t (df=5, skew=-0.35) physical volatility ratio RV/IV for VRP Physical EV & POP (default 0.80 indices, 0.90 single stocks)"
           >
-            Model RV/IV:
+            VRP RV/IV (t₅):
           </span>
           <input
             aria-label="Physical realized to implied volatility ratio"
@@ -272,7 +273,10 @@ export const TimeAndVolControls: React.FC<Props> = ({ frontDte }) => {
             max={1.5}
             step={0.05}
             value={rvIvRatio}
-            onChange={(e) => setField('rvIvRatio', Number(e.target.value))}
+            onChange={(e) => {
+              setField('rvIvUserOverridden', true);
+              setField('rvIvRatio', Number(e.target.value));
+            }}
             className="flex-1"
           />
           <span className="w-10 text-right font-mono font-semibold text-cyan-300">
@@ -280,7 +284,24 @@ export const TimeAndVolControls: React.FC<Props> = ({ frontDte }) => {
           </span>
           <button
             type="button"
-            onClick={() => setField('rvIvRatio', 1.0)}
+            onClick={() => {
+              setField('rvIvUserOverridden', false);
+              setField('rvIvRatio', assetRvIv);
+            }}
+            className={`px-1.5 py-0.5 rounded border text-[10px] font-mono cursor-pointer ${
+              Math.abs(rvIvRatio - assetRvIv) < 0.01
+                ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                : 'bg-[#090d14] border-[#1e293b] text-[#94a3b8] hover:text-[#f8fafc]'
+            }`}
+          >
+            {assetRvIv.toFixed(2)} VRP
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setField('rvIvUserOverridden', true);
+              setField('rvIvRatio', 1.0);
+            }}
             className={`px-1.5 py-0.5 rounded border text-[10px] font-mono cursor-pointer ${
               Math.abs(rvIvRatio - 1.0) < 0.01
                 ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
@@ -288,17 +309,6 @@ export const TimeAndVolControls: React.FC<Props> = ({ frontDte }) => {
             }`}
           >
             1.00 Fair
-          </button>
-          <button
-            type="button"
-            onClick={() => setField('rvIvRatio', 0.85)}
-            className={`px-1.5 py-0.5 rounded border text-[10px] font-mono cursor-pointer ${
-              Math.abs(rvIvRatio - 0.85) < 0.01
-                ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
-                : 'bg-[#090d14] border-[#1e293b] text-[#94a3b8] hover:text-[#f8fafc]'
-            }`}
-          >
-            0.85 VRP
           </button>
         </div>
 

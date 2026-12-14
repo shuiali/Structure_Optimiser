@@ -8,6 +8,7 @@ import {
   RobustPolicy,
   ScenarioResult,
   TruthAuditResult,
+  defaultRvIvRatio,
   defaultSpotVolBeta,
 } from '../math/black76';
 
@@ -47,6 +48,21 @@ export interface SearchCoverageStats {
     rejected: number;
     pareto: number;
   };
+}
+
+export interface ExitPlan {
+  mode: 'auto_peak_tent' | 'fixed_hold';
+  optimal_hold_days: number;
+  front_dte: number;
+  profit_target_25_usd: number;
+  profit_target_25_roc_pct: number;
+  est_days_to_25pct: number | null;
+  peak_tent_pnl_atm: number;
+  peak_tent_sigma_sym: number;
+  breakeven_exit_lower: number | null;
+  breakeven_exit_upper: number | null;
+  lower_be: number | null;
+  upper_be: number | null;
 }
 
 export interface DiscoveredCandidate {
@@ -129,6 +145,8 @@ export interface DiscoveredCandidate {
   net_wvega: number;
   score: number;
   eval_days: number;
+  auto_hold?: boolean;
+  exit_plan?: ExitPlan;
   eligibility?: 'QUALIFIED' | 'WARN' | 'REJECTED';
   rejection_reasons?: string[];
   pareto_optimal?: boolean;
@@ -334,7 +352,8 @@ export interface AppState {
   betaUserOverridden: boolean;
   termTiltPct: number; // -10 to +10
   useRealisticSlippage: boolean;
-  rvIvRatio: number; // 0.50 to 1.50 physical vol ratio (1.00 = strict RV=IV fair value)
+  rvIvRatio: number; // 0.50 to 1.50 physical vol ratio (0.80 index / 0.90 single stock default)
+  rvIvUserOverridden: boolean;
   robustPolicy: RobustPolicy; // 'iv_robust' | 'long_vol_convexity'
 
   // Chart visibility & mode
@@ -401,9 +420,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   clientSecret: '',
   refreshToken: '',
   hasEnvCredentials: false,
-  minDte: 0,
+  minDte: 3,
   maxDte: 45,
-  holdDays: 3,
+  holdDays: 0, // 0 = Auto Peak-Tent horizon
   maxCapital: 0,
   minBandSigma: 1.0,
   rankMode: 'balanced',
@@ -436,7 +455,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   betaUserOverridden: false,
   termTiltPct: 0.0,
   useRealisticSlippage: true,
-  rvIvRatio: 0.9,
+  rvIvRatio: 0.8,
+  rvIvUserOverridden: false,
   robustPolicy: 'iv_robust',
 
   chartMode: 'pnl_dollar',
@@ -506,7 +526,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           rank_mode: s.rankMode,
           allow_fallback: !s.liveOnly,
           live_only: s.liveOnly,
-          rv_iv_ratio: s.rvIvRatio,
+          rv_iv_ratio: s.rvIvUserOverridden ? s.rvIvRatio : null,
           robust_policy: s.robustPolicy,
         }),
       });
@@ -526,6 +546,10 @@ export const useAppStore = create<AppState>((set, get) => ({
           s.betaUserOverridden
             ? s.spotVolBeta
             : (data.spot_vol_beta ?? defaultSpotVolBeta(data.symbol)),
+        rvIvRatio:
+          s.rvIvUserOverridden
+            ? s.rvIvRatio
+            : (data.rv_iv_ratio ?? defaultRvIvRatio(data.symbol)),
         sourceUsed: data.source_used,
         dataSource: data.data_source || (data.source_used === 'tastytrade' ? 'LIVE' : 'SYNTHETIC'),
         quoteHygiene: data.quote_hygiene || null,

@@ -22,6 +22,9 @@ import numpy as np
 from scipy.special import erf
 
 RISK_FREE_RATE = 0.043
+COMMISSION_PER_CONTRACT = 0.65  # $0.65/contract/side realistic retail index/ETF commission
+VRP_STUDENT_T_DF = 5.0
+VRP_STUDENT_T_SKEW = -0.35
 ET = ZoneInfo("America/New_York")
 
 INDEX_SYMBOLS = {"SPY", "SPX", "SPXW", "XSP", "QQQ", "NDX", "IWM", "RUT", "DIA", "DJX"}
@@ -30,6 +33,11 @@ INDEX_SYMBOLS = {"SPY", "SPX", "SPXW", "XSP", "QQQ", "NDX", "IWM", "RUT", "DIA",
 def default_spot_vol_beta(symbol: str) -> float:
     """Asset-class spot-vol beta: strong for broad indices, weak for single stocks."""
     return -1.0 if (symbol or "").strip().upper() in INDEX_SYMBOLS else -0.35
+
+
+def default_rv_iv_ratio(symbol: str) -> float:
+    """Asset-class VRP default RV/IV ratio: 0.80 for broad indices, 0.90 for single stocks."""
+    return 0.80 if (symbol or "").strip().upper() in INDEX_SYMBOLS else 0.90
 
 
 # =============================================================================
@@ -209,7 +217,7 @@ def forward_variance_conserved_iv(
       var_consumed  = front_atm_iv^2 * (min(days_forward, front_dte) / 365)
       var_rem_atm   = max(var_total_atm - var_consumed, (0.50 * back_atm_iv)^2 * T_rem)
       atm_ratio     = clip(sqrt(var_rem_atm / T_rem) / back_atm_iv, 0.50, 1.85)
-      iv_proj       = clip(iv_j * atm_ratio, 0.03, 2.50)
+      iv_proj       = clip(iv_j * atm_ratio, 0.04, 2.50)
 
     Prevents both backwardation AND contango calendar/butterfly arbitrage mirages:
       - In backwardation (front > back), remaining back IV compresses.
@@ -225,9 +233,9 @@ def forward_variance_conserved_iv(
     T_rem = rem / 365.0
     var_total_atm = ref_back_atm * ref_back_atm * T_j
     var_consumed = front_atm_iv * front_atm_iv * min(days_forward, front_dte) / 365.0
-    var_rem_atm = max(var_total_atm - var_consumed, (0.05 * ref_back_atm) ** 2 * T_rem)
-    atm_ratio = min(2.20, max(0.05, math.sqrt(var_rem_atm / T_rem) / ref_back_atm))
-    return min(2.50, max(0.02, iv_j * atm_ratio))
+    var_rem_atm = max(var_total_atm - var_consumed, (0.50 * ref_back_atm) ** 2 * T_rem)
+    atm_ratio = min(1.85, max(0.50, math.sqrt(var_rem_atm / T_rem) / ref_back_atm))
+    return min(2.50, max(0.04, iv_j * atm_ratio))
 
 
 def effective_decay_days(
@@ -660,6 +668,67 @@ def norm_cdf_scalar(x: float) -> float:
 
 def norm_pdf_scalar(x: float) -> float:
     return math.exp(-0.5 * x * x) / SQRT_2PI
+
+
+def _skew_t_constants(df: float = VRP_STUDENT_T_DF, skew: float = VRP_STUDENT_T_SKEW) -> Tuple[float, float, float]:
+    """Hansen (1994) standardized Skewed Student-t constants (exact mean=0, variance=1)."""
+    nu = max(float(df), 2.5)
+    lam = max(-0.95, min(0.95, float(skew)))
+    c = math.gamma((nu + 1.0) * 0.5) / (math.sqrt(math.pi * (nu - 2.0)) * math.gamma(nu * 0.5))
+    a = 4.0 * lam * c * ((nu - 2.0) / (nu - 1.0))
+    b = math.sqrt(max(1e-12, 1.0 + 3.0 * lam * lam - a * a))
+    return a, b, c
+
+
+def skew_t_pdf(
+    z: np.ndarray,
+    df: float = VRP_STUDENT_T_DF,
+    skew: float = VRP_STUDENT_T_SKEW,
+) -> np.ndarray:
+    """Standardized Hansen Skewed Student-t PDF (df=5, left skew=-0.35 -> fat crash tail, mean=0, std=1)."""
+    nu = max(float(df), 2.5)
+    lam = max(-0.95, min(0.95, float(skew)))
+    a, b, c = _skew_t_constants(nu, lam)
+    thresh = -a / b
+    scale = np.where(z < thresh, 1.0 - lam, 1.0 + lam)
+    u = (b * z + a) / scale
+    return b * c * np.power(1.0 + (u * u) / (nu - 2.0), -0.5 * (nu + 1.0))
+
+
+def _student_t5_cdf_scalar(t: float) -> float:
+    """Exact closed-form CDF of standard Student-t with df = 5 (matches TS bit-for-bit)."""
+    s5 = math.sqrt(5.0)
+    theta = math.atan(t / s5)
+    denom = 5.0 + t * t
+    sin_cos = (t * s5) / denom
+    sin_cos3 = (5.0 * s5 * t) / (denom * denom)
+    return 0.5 + (theta + sin_cos + (2.0 / 3.0) * sin_cos3) / math.pi
+
+
+def skew_t_cdf_scalar(
+    z: float,
+    df: float = VRP_STUDENT_T_DF,
+    skew: float = VRP_STUDENT_T_SKEW,
+) -> float:
+    """Exact analytical CDF of Hansen Skewed Student-t (exact closed-form for df=5)."""
+    nu = max(float(df), 2.5)
+    lam = max(-0.95, min(0.95, float(skew)))
+    a, b, _ = _skew_t_constants(nu, lam)
+    thresh = -a / b
+    sqrt_factor = math.sqrt(nu / (nu - 2.0))
+    if abs(nu - 5.0) < 1e-9:
+        if z < thresh:
+            t_val = sqrt_factor * ((b * z + a) / (1.0 - lam))
+            return max(0.0, min(1.0, (1.0 - lam) * _student_t5_cdf_scalar(t_val)))
+        t_val = sqrt_factor * ((b * z + a) / (1.0 + lam))
+        return max(0.0, min(1.0, -lam + (1.0 + lam) * _student_t5_cdf_scalar(t_val)))
+    # Generic fallback via scipy.stats.t if non-5 df is requested
+    from scipy.stats import t as student_t_dist
+    if z < thresh:
+        t_val = sqrt_factor * ((b * z + a) / (1.0 - lam))
+        return max(0.0, min(1.0, float((1.0 - lam) * student_t_dist.cdf(t_val, nu))))
+    t_val = sqrt_factor * ((b * z + a) / (1.0 + lam))
+    return max(0.0, min(1.0, float(-lam + (1.0 + lam) * student_t_dist.cdf(t_val, nu))))
 
 
 def black76_price_scalar(
@@ -1355,6 +1424,7 @@ def price_structure_grid(
     put_iv_shift: float = 0.0,
     call_iv_shift: float = 0.0,
     front_ref: Optional[Tuple[float, float]] = None,
+    commission_per_contract: Optional[float] = None,
 ) -> np.ndarray:
     """
     Computes realistic P&L across S_grid at T + days_forward using Implied-Forward Black-76.
@@ -1365,16 +1435,25 @@ def price_structure_grid(
       - Per-expiration forward projection F_e(S, days_forward) accounting for crossed dividends
       - Spot-vol correlation beta scaled by min(1.6, sqrt(30 / max(DTE, 5)))
       - Optional term-structure tilt, tenor twist (front/back IV shifts), and skew (put/call IV shifts)
-      - Entry/exit bid-ask slippage
+      - Entry/exit bid-ask slippage + realistic commissions ($0.65/contract/side when slippage enabled)
     """
+    frictionless = entry_slippage_frac <= 0.0 and exit_slippage_frac <= 0.0
+    comm_side = (
+        0.0
+        if (commission_per_contract is None and frictionless)
+        else (COMMISSION_PER_CONTRACT if commission_per_contract is None else max(0.0, float(commission_per_contract)))
+    )
+
     if custom_entry_cost is not None:
         entry_cost = custom_entry_cost
     else:
         entry_cost = 0.0
         for c, q in legs:
+            if q == 0:
+                continue
             half_sp = max(0.0, (c.ask - c.bid) * 0.5)
             fill = c.mid + (entry_slippage_frac * half_sp if q > 0 else -entry_slippage_frac * half_sp)
-            entry_cost += q * fill * 100.0
+            entry_cost += q * fill * 100.0 + abs(q) * comm_side
 
     rel_move = (S_grid - spot) / max(spot, 1e-4)
     total_val = np.zeros_like(S_grid, dtype=float)
@@ -1443,8 +1522,9 @@ def price_structure_grid(
             r,
         )
         exit_drag = max(0.0, (c.ask - c.bid) * exit_slippage_frac) if rem_dte > 1e-6 else 0.0
+        exit_comm = abs(q) * comm_side if rem_dte > 1e-6 else 0.0
         p_adj = np.maximum(0.0, p - exit_drag if q > 0 else p + exit_drag)
-        total_val += q * p_adj * 100.0
+        total_val += q * p_adj * 100.0 - exit_comm
 
     return total_val - entry_cost
 
@@ -1465,6 +1545,7 @@ def _make_structure_scalar_and_grid_eval(
     call_iv_shift: float = 0.0,
     trading_hours_only: bool = False,
     time_anchor: Optional[datetime] = None,
+    commission_per_contract: Optional[float] = None,
 ):
     """Precomputes leg invariants for ultra-fast scalar Brent root-finding & vectorized evaluation."""
     r = curve.risk_free_rate if curve else RISK_FREE_RATE
@@ -1476,12 +1557,19 @@ def _make_structure_scalar_and_grid_eval(
     multi_exp = len(set(dtes)) > 1
     front_dte, front_atm_iv = front_reference(active, curve)
 
+    frictionless = entry_slippage_frac <= 0.0 and exit_slippage_frac <= 0.0
+    comm_side = (
+        0.0
+        if (commission_per_contract is None and frictionless)
+        else (COMMISSION_PER_CONTRACT if commission_per_contract is None else max(0.0, float(commission_per_contract)))
+    )
+
     entry_cost = 0.0
     leg_pre = []
     for c, q in active:
         half_sp = max(0.0, (c.ask - c.bid) * 0.5)
         fill = c.mid + (entry_slippage_frac * half_sp if q > 0 else -entry_slippage_frac * half_sp)
-        entry_cost += q * fill * 100.0
+        entry_cost += q * fill * 100.0 + abs(q) * comm_side
 
         eff_days_fwd = effective_decay_days(days_forward, c.dte, trading_hours_only, time_anchor)
         rem_dte = max(c.dte - eff_days_fwd, 0.0)
@@ -1501,14 +1589,15 @@ def _make_structure_scalar_and_grid_eval(
         )
         const_shift = manual_iv_shift + term_tilt * tilt_weight + tenor_shift + skew_shift
         exit_drag = max(0.0, (c.ask - c.bid) * exit_slippage_frac) if rem_dte > 1e-6 else 0.0
-        leg_pre.append((c, q, rem_T, term_mult, base_iv, const_shift, exit_drag))
+        exit_comm = abs(q) * comm_side if rem_dte > 1e-6 else 0.0
+        leg_pre.append((c, q, rem_T, term_mult, base_iv, const_shift, exit_drag, exit_comm))
 
     inv_spot = 1.0 / max(spot, 1e-4)
 
     def eval_scalar(S: float) -> float:
         rel_move = (S - spot) * inv_spot
         total_val = 0.0
-        for c, q, rem_T, term_mult, base_iv, const_shift, exit_drag in leg_pre:
+        for c, q, rem_T, term_mult, base_iv, const_shift, exit_drag, exit_comm in leg_pre:
             F = (
                 float(curve.project_forward(c.expiration, S, days_forward))
                 if curve is not None
@@ -1517,7 +1606,7 @@ def _make_structure_scalar_and_grid_eval(
             sig = min(2.50, max(0.01, base_iv + (spot_vol_beta * rel_move) * term_mult + const_shift))
             p = black76_price_scalar(F, c.strike, rem_T, sig, c.right, r)
             p_adj = max(0.0, p - exit_drag if q > 0 else p + exit_drag)
-            total_val += q * p_adj * 100.0
+            total_val += q * p_adj * 100.0 - exit_comm
         return total_val - entry_cost
 
     def eval_grid(S_grid: np.ndarray) -> np.ndarray:
@@ -1539,6 +1628,7 @@ def _make_structure_scalar_and_grid_eval(
             back_iv_shift=back_iv_shift,
             put_iv_shift=put_iv_shift,
             call_iv_shift=call_iv_shift,
+            commission_per_contract=comm_side,
         )
 
     return eval_scalar, eval_grid
@@ -1987,11 +2077,16 @@ def integrate_distribution_metrics(
     T_eval: float,
     green_intervals: List[dict],
     drift: float = 0.0,
+    distribution: str = "skew_t",
+    df: float = VRP_STUDENT_T_DF,
+    skew: float = VRP_STUDENT_T_SKEW,
 ) -> dict:
     """
-    Integrates expected value (Composite Simpson quadrature on lognormal density),
-    modelled POP (exact analytical lognormal CDF across Brent-refined green intervals),
-    and 5% Expected Shortfall (tail CVaR).
+    Integrates expected value (Composite Simpson quadrature), modelled POP (exact analytical CDF
+    across Brent-refined green intervals), and 5% Expected Shortfall (tail CVaR).
+      - `distribution == "skew_t"` (default): Fat-Tailed Skewed Student-t (df=5, left skew=-0.35)
+        for realistic SPX VRP Physical_EV / Win_Pct without Gaussian tail blindness.
+      - `distribution == "lognormal"`: Standard risk-neutral lognormal for Fair_EV_RN bug checks.
     """
     n = len(S_grid)
     sig = max(sigma_dist, 0.03)
@@ -2008,14 +2103,16 @@ def integrate_distribution_metrics(
     simp_w *= dS / (3.0 if (n >= 3 and n % 2 == 1) else 2.0)
 
     z = (np.log(S_grid / spot) - (drift - 0.5 * sig * sig) * T_eval) / sig_sqrt_T
-    pdf = norm_pdf(z) / (S_grid * sig_sqrt_T)
+    use_skew_t = distribution == "skew_t"
+    dens = skew_t_pdf(z, df=df, skew=skew) if use_skew_t else norm_pdf(z)
+    pdf = dens / (S_grid * sig_sqrt_T)
     raw_mass = simp_w * pdf
     mass_sum = float(np.sum(raw_mass))
     probs = raw_mass / mass_sum if mass_sum > 0 else np.full(n, 1.0 / n)
 
     ev = float(np.sum(probs * pnl_grid))
 
-    # Analytical lognormal CDF across exact green intervals
+    # Analytical CDF across exact green intervals
     pop_prob = 0.0
     for ivl in green_intervals:
         lo_v = ivl.get("lower")
@@ -2024,12 +2121,12 @@ def integrate_distribution_metrics(
             cdf_lo = 0.0
         else:
             z_lo = (math.log(max(lo_v, 1e-6) / spot) - (drift - 0.5 * sig * sig) * T_eval) / sig_sqrt_T
-            cdf_lo = norm_cdf_scalar(z_lo)
+            cdf_lo = skew_t_cdf_scalar(z_lo, df=df, skew=skew) if use_skew_t else norm_cdf_scalar(z_lo)
         if ivl.get("upper_censored") or hi_v is None:
             cdf_hi = 1.0
         else:
             z_hi = (math.log(max(hi_v, 1e-6) / spot) - (drift - 0.5 * sig * sig) * T_eval) / sig_sqrt_T
-            cdf_hi = norm_cdf_scalar(z_hi)
+            cdf_hi = skew_t_cdf_scalar(z_hi, df=df, skew=skew) if use_skew_t else norm_cdf_scalar(z_hi)
         pop_prob += max(0.0, cdf_hi - cdf_lo)
     pop_pct = min(99.99, max(0.0, pop_prob * 100.0))
 
@@ -2079,22 +2176,27 @@ def run_truth_audit(
     physical_ev: Optional[float] = None,
     fair_ev_rn: Optional[float] = None,
     expected_shortfall_5pct: Optional[float] = None,
-    rv_iv_ratio: float = 1.0,
+    rv_iv_ratio: float = 0.80,
     scenario_matrix: Optional[Sequence[dict]] = None,
     net_volga: float = 0.0,
     net_vanna: float = 0.0,
     net_wvega: float = 0.0,
     robust_policy: str = "iv_robust",
     min_buf_pct: float = 0.75,
+    green_sigma_sym: Optional[float] = None,
 ) -> dict:
     """
-    Runs the 7 mandatory quantitative truth gates and returns structured PASS | WARN | FAIL
-    verdicts + human-readable mathematical explanations.
-    Hard rules:
-      - Negative declared net EV (physical_ev <= 0) can NEVER receive PASS.
-      - Red ATM core (pnl_atm <= 0) or symmetric_atm_buffer_pct < min_buf_pct fails atm_core_buffer.
+    Runs the 7 mandatory quantitative truth gates (v3.3 calibrated for live SPX/SPY wide-tent trading):
+      - Defined Risk: 100% cumulative per-expiration PASS
+      - Parity Integrity: <= $0.50 PASS (+ Fair_EV_RN no-arbitrage mirage sanity check; NEVER requires Fair_EV_RN > 0)
+      - ATM Core & Symmetric Buffer: PnL(S0) > 0 AND (Sym_Buf_SD >= 1.0σ OR >= 1.5%) PASS
+      - Expectancy: Physical_EV > 0 (after realistic slippage + commissions) under fat-tailed VRP density PASS
+      - Vol Resilience: BOTH -3% IV and +3% IV at ATM > $0 PASS, only one > $0 WARN, both red FAIL
+      - Dividend Safe: no short call ex-dividend assignment trap
+      - Liquidity & Quote Freshness: live RTH quotes with bid-ask drag < 35% of realistic target profit PASS
     """
     gates: List[dict] = []
+    cap_denom = max(capital, 50.0)
 
     # 1. Defined Risk: Cumulative Call & Put qty >= 0 at EVERY expiration milestone
     def_ok, def_diag = verify_cumulative_defined_risk(legs)
@@ -2179,29 +2281,30 @@ def run_truth_audit(
             pcp_ps = abs((pair["C"].mid - pair["P"].mid) - disc_k * (F_k - strike_k))
             leg_pcp_err_dollars = max(leg_pcp_err_dollars, pcp_ps * 100.0)
 
-    # Note: chain_pcp_err_dollars & leg_pcp_err_dollars are per-contract ($100 multiplier);
-    # a $0.05/sh bid-ask tick rounding = $5/contract, while a $2.00/sh corruption = $200/contract.
     pcp_per_share = max(chain_pcp_err_dollars, leg_pcp_err_dollars) / 100.0
-    parity_err = max(t0_model_err, no_arb_err_dollars, leg_pcp_err_dollars, chain_pcp_err_dollars)
+    # Fair_EV_RN no-arbitrage bug sanity check: flags impossible contango/backwardation mirage ONLY if huge positive
+    rn_mirage_warn = fair_ev_rn is not None and fair_ev_rn > max(25.0, 0.15 * cap_denom)
 
-    if unconverged_count > 0 or no_arb_err_dollars > 1.50 or pcp_per_share > 0.25 or t0_model_err > 1.50:
+    if unconverged_count > 0 or no_arb_err_dollars > 1.50 or pcp_per_share > 1.00 or t0_model_err > 1.50:
         p_status = "FAIL"
         p_detail = (
             f"Parity/quote integrity violation: T+0 model err=${t0_model_err:.2f}, "
             f"put-call-forward parity err=${pcp_per_share:.3f}/sh, "
             f"no-arb bound err=${no_arb_err_dollars:.2f}, unconverged={unconverged_count}."
         )
-    elif pcp_per_share > 0.10 or t0_model_err > 0.50 or no_arb_err_dollars > 0.50:
+    elif pcp_per_share > 0.50 or t0_model_err > 0.50 or no_arb_err_dollars > 0.50 or rn_mirage_warn:
         p_status = "WARN"
+        mirage_bit = f"; RN sanity check Fair_EV_RN=+${fair_ev_rn:.2f} (>15% cap)" if rn_mirage_warn else ""
         p_detail = (
             f"Minor parity discrepancy: T+0 model err=${t0_model_err:.2f}, "
-            f"put-call-forward parity err=${pcp_per_share:.3f}/sh."
+            f"put-call-forward parity err=${pcp_per_share:.3f}/sh{mirage_bit}."
         )
     else:
         p_status = "PASS"
+        rn_bit = f", RN bug-check=${fair_ev_rn:+.2f}" if fair_ev_rn is not None else ""
         p_detail = (
-            f"Independent put-call-forward parity (${pcp_per_share:.3f}/sh <= $0.10) and "
-            f"T+0 model consistency (${t0_model_err:.2f} <= $0.50) verified."
+            f"Put-call-forward parity (${pcp_per_share:.3f}/sh <= $0.50) and "
+            f"T+0 model consistency (${t0_model_err:.2f} <= $0.50{rn_bit}) verified."
         )
     gates.append(
         {
@@ -2213,45 +2316,46 @@ def run_truth_audit(
         }
     )
 
-    # 3. Two-Sided ATM Core Buffer & Robust Intersection
+    # 3. Two-Sided ATM Core & Symmetric Buffer (PnL(S0) > 0 AND Sym_Buf_SD >= 1.0σ or >= 1.5%)
     sym_buf = symmetric_atm_buffer_pct if symmetric_atm_buffer_pct is not None else (0.5 * buffer_pct if pnl_atm > 0 else 0.0)
     rob_buf = robust_atm_buffer_pct if robust_atm_buffer_pct is not None else sym_buf
-    low_dist_pct = ((spot - lower_trigger) / spot * 100.0) if lower_trigger else 99.0
-    high_dist_pct = ((upper_trigger - spot) / spot * 100.0) if upper_trigger else 99.0
-    min_trig_dist = min(low_dist_pct, high_dist_pct)
+    sym_sd = float(green_sigma_sym) if green_sigma_sym is not None else None
+    meets_pass_buf = (sym_sd is not None and sym_sd >= 1.0 - 1e-6) or sym_buf >= 1.50
+    meets_warn_buf = (sym_sd is not None and sym_sd >= 0.65 - 1e-6) or sym_buf >= min_buf_pct
 
-    if pnl_atm <= 0.0 or sym_buf < min_buf_pct or (robust_policy == "iv_robust" and rob_buf <= 0.0):
+    if pnl_atm <= 0.0 or not meets_warn_buf:
         atm_status = "FAIL"
+        sd_str = f" / ±{sym_sd:.2f}σ" if sym_sd is not None else ""
         atm_detail = (
-            f"Red ATM core (${pnl_atm:.0f}), narrow smaller-side buffer ({sym_buf:.2f}% < {min_buf_pct:.2f}%), "
-            f"or collapsed scenario intersection ({rob_buf:.2f}%)."
+            f"Red ATM core (${pnl_atm:.0f}) or narrow smaller-side buffer ({sym_buf:.2f}%{sd_str})."
         )
-    elif sym_buf < max(1.25, min_buf_pct * 1.6) or min_trig_dist < 0.9 or (robust_policy == "long_vol_convexity" and rob_buf <= 0.0):
+    elif not meets_pass_buf:
         atm_status = "WARN"
+        sd_str = f" (±{sym_sd:.2f}σ < 1.0σ)" if sym_sd is not None else ""
         atm_detail = (
-            f"Tight two-sided ATM buffer (min-side {sym_buf:.2f}%, robust {rob_buf:.2f}%, "
-            f"stop dist {min_trig_dist:.1f}%)."
+            f"Positive ATM core (+${pnl_atm:.0f}) but tight symmetric buffer ({sym_buf:.2f}%{sd_str}; "
+            f"target >= 1.0σ or 1.5%)."
         )
     else:
         atm_status = "PASS"
+        sd_str = f" (±{sym_sd:.2f}σ)" if sym_sd is not None else ""
         atm_detail = (
-            f"Positive ATM core (+${pnl_atm:.0f}), min-side buffer {sym_buf:.2f}%, "
-            f"robust scenario intersection {rob_buf:.2f}%."
+            f"Positive ATM core (+${pnl_atm:.0f}), symmetric buffer {sym_buf:.2f}%{sd_str}, "
+            f"robust intersection {rob_buf:.2f}%."
         )
     gates.append(
         {
             "id": "atm_core_buffer",
             "label": "ATM Core",
             "status": atm_status,
-            "value": f"{sym_buf:.1f}% Min",
+            "value": f"±{sym_sd:.2f}σ" if sym_sd is not None else f"{sym_buf:.1f}% Min",
             "detail": atm_detail,
         }
     )
 
-    # 4. Expectancy Gate (Negative net EV can NEVER receive PASS)
-    cap_denom = max(capital, 50.0)
+    # 4. Expectancy Gate (Physical_EV > 0 after realistic slippage + fees under fat-tailed VRP; NEVER gates on Fair_EV_RN)
     ev_val = physical_ev if physical_ev is not None else 0.0
-    rn_val = fair_ev_rn if fair_ev_rn is not None else ev_val
+    rn_val = fair_ev_rn if fair_ev_rn is not None else 0.0
     ev_roc = (ev_val / cap_denom) * 100.0
     es_txt = f" | Tail ES5%: ${expected_shortfall_5pct:.0f}" if expected_shortfall_5pct is not None else ""
     if physical_ev is None:
@@ -2262,22 +2366,15 @@ def run_truth_audit(
         ev_status = "FAIL"
         ev_badge = f"-${abs(ev_val):.0f}"
         ev_detail = (
-            f"Negative net modelled EV (${ev_val:.2f} at RV/IV={rv_iv_ratio:.2f}; "
-            f"RN fair EV=${rn_val:.2f}{es_txt}). Negative EV cannot pass."
-        )
-    elif ev_roc < 0.5:
-        ev_status = "WARN"
-        ev_badge = f"+${ev_val:.0f}"
-        ev_detail = (
-            f"Thin positive net EV (+${ev_val:.2f}, {ev_roc:.2f}% ROC at RV/IV={rv_iv_ratio:.2f}; "
-            f"RN fair EV=${rn_val:.2f}{es_txt})."
+            f"Negative net VRP Physical EV (${ev_val:.2f} at RV/IV={rv_iv_ratio:.2f}, t_5 skew=-0.35; "
+            f"RN check=${rn_val:.2f}{es_txt}). Negative EV cannot pass."
         )
     else:
         ev_status = "PASS"
         ev_badge = f"+${ev_val:.0f}"
         ev_detail = (
-            f"Positive net modelled EV (+${ev_val:.2f}, {ev_roc:.2f}% ROC at RV/IV={rv_iv_ratio:.2f}; "
-            f"RN fair EV=${rn_val:.2f}{es_txt})."
+            f"Positive net VRP Physical EV (+${ev_val:.2f}, {ev_roc:.2f}% ROC at RV/IV={rv_iv_ratio:.2f}, "
+            f"t_5 skew=-0.35; RN check=${rn_val:.2f}{es_txt})."
         )
     gates.append(
         {
@@ -2289,49 +2386,34 @@ def run_truth_audit(
         }
     )
 
-    # 5. Volatility Robustness (Individual scenario checks, never hidden inside one up-down span)
+    # 5. Vol Resilience (BOTH -3% IV and +3% IV at ATM > $0 -> PASS; only one > $0 -> WARN; both red -> FAIL)
     if scenario_matrix:
         vol_ids = {"iv_up_3", "iv_dn_3", "twist_front_up", "twist_front_dn", "skew_steepen", "skew_flatten"}
         vol_scens = [s for s in scenario_matrix if s.get("id") in vol_ids]
         by_id = {s.get("id"): s for s in vol_scens}
         n_vol_pass = sum(1 for s in vol_scens if s.get("passes_atm"))
-        worst_vol = min((float(s.get("atm_pnl", 0.0)) for s in vol_scens), default=0.0)
-        iv_up_ok = bool(by_id.get("iv_up_3", {}).get("passes_atm", False))
-        iv_dn_ok = bool(by_id.get("iv_dn_3", {}).get("passes_atm", False))
+        iv_up_s = by_id.get("iv_up_3", {})
+        iv_dn_s = by_id.get("iv_dn_3", {})
+        iv_up_ok = bool(iv_up_s.get("passes_atm", False))
+        iv_dn_ok = bool(iv_dn_s.get("passes_atm", False))
+        iv_up_pnl = float(iv_up_s.get("atm_pnl", 0.0))
+        iv_dn_pnl = float(iv_dn_s.get("atm_pnl", 0.0))
 
-        if robust_policy == "long_vol_convexity":
-            if (
-                net_volga > 0.0
-                and iv_up_ok
-                and iv_dn_ok
-                and abs(net_wvega) <= 0.35 * cap_denom
-                and worst_vol >= -0.25 * cap_denom
-            ):
-                vr_status = "PASS" if n_vol_pass >= 4 else "WARN"
-            elif (net_volga <= 0.0 and not iv_up_ok) or worst_vol < -0.25 * cap_denom:
-                vr_status = "FAIL"
-            else:
-                vr_status = "WARN"
-            vr_val = f"Vg {net_volga:+.1f}"
-            vr_detail = (
-                f"Long-Vol Convexity mode: Volga={net_volga:+.2f}, Vanna={net_vanna:+.2f}, "
-                f"W-Vega=${net_wvega:+.0f}, IV+3%={'OK' if iv_up_ok else 'FAIL'}, "
-                f"IV-3%={'OK' if iv_dn_ok else 'FAIL'}, {n_vol_pass}/{len(vol_scens)} vol scenarios ATM>0 "
-                f"(worst ${worst_vol:.0f})."
-            )
+        if iv_up_ok and iv_dn_ok:
+            vr_status = "PASS"
+            vr_val = "±3% IV OK" if robust_policy != "long_vol_convexity" else f"Vg {net_volga:+.1f}"
+        elif iv_up_ok or iv_dn_ok:
+            vr_status = "WARN"
+            vr_val = "1/2 ±3% IV"
         else:
-            if not (iv_up_ok and iv_dn_ok) or n_vol_pass < 4 or worst_vol < -0.25 * cap_denom:
-                vr_status = "FAIL"
-            elif n_vol_pass < len(vol_scens):
-                vr_status = "WARN"
-            else:
-                vr_status = "PASS"
-            vr_val = f"{n_vol_pass}/{len(vol_scens)} Vol"
-            vr_detail = (
-                f"{n_vol_pass}/{len(vol_scens)} vol/skew/twist scenarios stay ATM>0 "
-                f"(IV+3%={'OK' if iv_up_ok else 'FAIL'}, IV-3%={'OK' if iv_dn_ok else 'FAIL'}, "
-                f"worst=${worst_vol:.0f}, Volga={net_volga:+.2f})."
-            )
+            vr_status = "FAIL"
+            vr_val = "0/2 ±3% IV"
+
+        vr_detail = (
+            f"Dual-direction IV survival: +3% IV=${iv_up_pnl:+.0f} ({'OK' if iv_up_ok else 'RED'}), "
+            f"-3% IV=${iv_dn_pnl:+.0f} ({'OK' if iv_dn_ok else 'RED'}), "
+            f"{n_vol_pass}/{len(vol_scens)} vol scenarios ATM>0, Volga={net_volga:+.2f}, Vanna={net_vanna:+.2f}."
+        )
     else:
         iv_span_pct = (iv_shock_dollars / cap_denom) * 100.0
         if iv_span_pct <= 15.0:
@@ -2401,7 +2483,7 @@ def run_truth_audit(
         }
     )
 
-    # 7. Liquidity & Quote Quality
+    # 7. Liquidity & Quote Freshness (realistic bid-ask drag < 35% of realistic target profit)
     total_ba_dollars = sum(abs(q) * max(0.0, c.ask - c.bid) * 100.0 for c, q in legs if q != 0)
     entry_slip_dollars = 0.5 * 0.30 * total_ba_dollars
     low_oi_legs = [f"{c.strike:g}{c.right} (OI {c.oi})" for c, q in legs if q != 0 and c.oi < 50]
@@ -2415,15 +2497,11 @@ def run_truth_audit(
         for c, q in legs
         if q != 0 and "stale" in c.quote_flags
     ]
-    wide_legs = [
-        f"{c.strike:g}{c.right} ({((c.ask - c.bid) / max(c.mid, 0.05)) * 100:.0f}%)"
-        for c, q in legs
-        if q != 0 and (c.ask - c.bid) > 0.03 and ((c.ask - c.bid) / max(c.mid, 0.05)) > 0.10
-    ]
+    # Only flag truly broken spreads on non-penny legs (cheap protective wings naturally have higher % spread)
     very_wide_legs = [
         f"{c.strike:g}{c.right} (${c.bid:.2f}/${c.ask:.2f})"
         for c, q in legs
-        if q != 0 and (c.ask - c.bid) > 0.05 and ((c.ask - c.bid) / max(c.mid, 0.05)) > 0.22
+        if q != 0 and c.mid >= 1.00 and (c.ask - c.bid) > 0.50 and ((c.ask - c.bid) / c.mid) > 0.40
     ]
     ba_vs_maxp = (total_ba_dollars / max(max_profit, 1.0)) * 100.0 if max_profit > 0 else 999.0
 
@@ -2434,13 +2512,13 @@ def run_truth_audit(
         if max_profit <= 0:
             fail_bits.append("Non-positive max profit")
         if very_wide_legs:
-            fail_bits.append("Very wide spread (>22% & >$0.05): " + ", ".join(very_wide_legs))
+            fail_bits.append("Broken wide spread (>40% & >$0.50): " + ", ".join(very_wide_legs))
         if ba_vs_maxp > 75.0:
             fail_bits.append(
-                f"Full bid-ask width (${total_ba_dollars:.0f}, entry slip ~${entry_slip_dollars:.0f}) consumes {ba_vs_maxp:.0f}% of max profit"
+                f"Full bid-ask width (${total_ba_dollars:.0f}, entry slip ~${entry_slip_dollars:.0f}) consumes {ba_vs_maxp:.0f}% of target profit"
             )
         lq_detail = "; ".join(fail_bits)
-    elif low_oi_legs or wide_legs or one_sided_legs or stale_legs or ba_vs_maxp > 35.0:
+    elif low_oi_legs or one_sided_legs or stale_legs or ba_vs_maxp >= 35.0:
         lq_status = "WARN"
         lq_val = f"{ba_vs_maxp:.0f}% B/A"
         reasons = []
@@ -2450,15 +2528,13 @@ def run_truth_audit(
             reasons.append("Stale quote: " + ", ".join(stale_legs))
         if low_oi_legs:
             reasons.append("Low OI: " + ", ".join(low_oi_legs))
-        if wide_legs:
-            reasons.append("Spread >10% mid: " + ", ".join(wide_legs))
-        if ba_vs_maxp > 35.0:
-            reasons.append(f"Total bid-ask width is {ba_vs_maxp:.0f}% of realistic max profit")
+        if ba_vs_maxp >= 35.0:
+            reasons.append(f"Total bid-ask drag is {ba_vs_maxp:.0f}% (>= 35%) of realistic target profit")
         lq_detail = "; ".join(reasons)
     else:
         lq_status = "PASS"
         lq_val = f"{ba_vs_maxp:.0f}% B/A"
-        lq_detail = f"Tight spreads (${total_ba_dollars:.0f} total width, {ba_vs_maxp:.0f}% of max profit) and OI >= 50 on all legs."
+        lq_detail = f"Live liquid spreads (${total_ba_dollars:.0f} total B/A, {ba_vs_maxp:.0f}% < 35% of target profit) and OI >= 50 on all legs."
     gates.append(
         {
             "id": "liquidity_quality",
@@ -2539,26 +2615,85 @@ def resolve_reference_atm_iv_and_drift(
     return sigma_ref, rn_drift
 
 
+def resolve_optimal_hold_days(
+    legs: Sequence[Tuple[OptionContract, int]],
+    spot: float,
+    curve: ForwardCurve,
+    spot_vol_beta: float,
+    rv_iv_ratio: float,
+    capital: float,
+) -> Tuple[float, float, float]:
+    """
+    Automatically finds the most favorable tent horizon (`optimal_hold_days`) across the front
+    expiration lifecycle (sweeping 35%, 55%, 72%, 88%, 100% of front_dte).
+    Returns (best_days, best_atm_pnl, best_sym_sd).
+    """
+    active = [(c, int(q)) for c, q in legs if int(q) != 0]
+    if not active:
+        return 1.0, 0.0, 0.0
+    front_dte = min(c.dte for c, _ in active)
+    if front_dte <= 0.5:
+        atm0 = float(price_structure_grid(active, spot, np.array([spot]), front_dte, curve=curve, spot_vol_beta=spot_vol_beta)[0])
+        return front_dte, atm0, 0.0
+
+    fracs = (0.25, 0.40, 0.55, 0.72, 0.88, 1.00)
+    cand_days = sorted({min(front_dte, max(0.5, round(front_dte * f, 3))) for f in fracs})
+    cap_d = max(capital, 50.0)
+    leg_strikes = [c.strike for c, _ in active]
+    best_obj = -1e18
+    best_tuple = (cand_days[-1], 0.0, 0.0)
+    S_spot = np.array([spot], dtype=float)
+
+    for hd in cand_days:
+        sigma_ref, _ = resolve_reference_atm_iv_and_drift(active, spot, curve, hd)
+        sd_move = spot * sigma_ref * math.sqrt(max(hd, 0.05) / 365.0)
+        sd_pct = max((sd_move / max(spot, 1e-6)) * 100.0, 1e-6)
+        lo_h = max(0.5, spot - 4.0 * sd_move)
+        hi_h = spot + 4.0 * sd_move
+        sc_fn, gd_fn = _make_structure_scalar_and_grid_eval(
+            active, spot, hd, curve=curve, spot_vol_beta=spot_vol_beta
+        )
+        geom = find_atm_profit_interval(sc_fn, spot, lo_h, hi_h, n_side=24, grid_eval_fn=gd_fn, strikes=leg_strikes)
+        atm_p = float(geom["atm_pnl"])
+        sym_sd = min(float(geom["symmetric_atm_buffer_pct"]) / sd_pct, 5.0) if geom["atm_profitable"] else 0.0
+        iv_up = float(price_structure_grid(active, spot, S_spot, hd, curve=curve, spot_vol_beta=spot_vol_beta, manual_iv_shift=+0.03)[0])
+        iv_dn = float(price_structure_grid(active, spot, S_spot, hd, curve=curve, spot_vol_beta=spot_vol_beta, manual_iv_shift=-0.03)[0])
+        both_iv = iv_up > 0.0 and iv_dn > 0.0
+        # Favor horizons where the tent is wide, positive at ATM, survives +-3% IV, and reaches strong ROC
+        obj = (
+            (18.0 if both_iv else (4.0 if (iv_up > 0.0 or iv_dn > 0.0) else -10.0))
+            + 20.0 * min(sym_sd, 2.5)
+            + 120.0 * max(-0.20, min(0.35, atm_p / cap_d))
+            + (3.0 if (0.50 * front_dte <= hd <= 0.90 * front_dte) else 0.0)
+        )
+        if obj > best_obj:
+            best_obj = obj
+            best_tuple = (hd, atm_p, sym_sd)
+
+    return best_tuple
+
+
 def evaluate_candidate(
     name: str,
     family: str,
     legs: List[Tuple[OptionContract, int]],
     spot: float,
     curve: ForwardCurve,
-    hold_days: float,
+    hold_days: Optional[float],
     spot_vol_beta: float,
     max_capital: float = 0.0,
-    rv_iv_ratio: float = 1.0,
+    rv_iv_ratio: float = 0.80,
     robust_policy: str = "iv_robust",
 ) -> Optional[dict]:
     """
-    Evaluates a multi-leg candidate under Implied-Forward Black-76, enforcing:
+    Evaluates a multi-leg candidate under Implied-Forward Black-76 (v3.3), enforcing:
       - Strict per-expiration cumulative defined risk
+      - Auto peak-tent horizon selection when `hold_days is None or hold_days <= 0`
       - Exact Brent root-finding & two-sided ATM buffer geometry (no censored edge mirages)
       - 10-scenario surface/execution stress matrix & robust ATM interval intersection
-      - Dual distribution expectancy (fair_ev_rn vs physical_ev) + 5% Expected Shortfall
-      - Analytical portfolio Volga & Vanna
-      - Full 7-Gate Truth Audit attachment
+      - Fat-Tailed Skewed Student-t (df=5, skew=-0.35) Physical_EV / POP / ES5% vs zero-slippage RN Fair_EV_RN
+      - Structured Exit Plan (25% profit target + peak tent horizon + breakeven proximity exit levels)
+      - Analytical portfolio Volga & Vanna & full 7-Gate Truth Audit attachment
     """
     clean_legs = [(c, int(q)) for c, q in legs if int(q) != 0]
     if not clean_legs:
@@ -2572,9 +2707,17 @@ def evaluate_candidate(
         return None
 
     front_dte = min(c.dte for c, _ in clean_legs)
-    eval_days = min(max(hold_days, 0.05), front_dte)
+    auto_hold = hold_days is None or float(hold_days) <= 0.0
+    if auto_hold:
+        peak_days, peak_atm_est, peak_sym_sd_est = resolve_optimal_hold_days(
+            clean_legs, spot, curve, spot_vol_beta, rv_iv_ratio, capital
+        )
+        eval_days = min(max(peak_days, 0.05), front_dte)
+    else:
+        eval_days = min(max(float(hold_days), 0.05), front_dte)
+        peak_days, peak_atm_est, peak_sym_sd_est = eval_days, 0.0, 0.0
 
-    # Canonical +-6.0 SD decision domain (odd N=241 for exact Simpson quadrature, truncated tail mass < 1e-6)
+    # Canonical +-6.0 SD decision domain (odd N=241 for exact Simpson quadrature)
     sigma_ref, rn_drift = resolve_reference_atm_iv_and_drift(clean_legs, spot, curve, eval_days)
     sigma_phys = min(1.50, max(0.04, sigma_ref * max(0.25, rv_iv_ratio)))
     sigma_span = max(sigma_ref, sigma_phys)
@@ -2599,8 +2742,18 @@ def evaluate_candidate(
         clean_legs, spot, eval_days, curve=curve, spot_vol_beta=spot_vol_beta
     )
     pnl_real = base_grid(S_grid)
+    # Fair_EV_RN: strict no-arbitrage bug check (RV=IV, beta=0, ZERO slippage & ZERO commissions)
     pnl_rn = price_structure_grid(
-        clean_legs, spot, S_grid, eval_days, curve=curve, spot_vol_beta=0.0, manual_iv_shift=0.0
+        clean_legs,
+        spot,
+        S_grid,
+        eval_days,
+        curve=curve,
+        spot_vol_beta=0.0,
+        manual_iv_shift=0.0,
+        entry_slippage_frac=0.0,
+        exit_slippage_frac=0.0,
+        commission_per_contract=0.0,
     )
     pnl_t0 = price_structure_grid(
         clean_legs, spot, S_grid, 0.0, curve=curve, spot_vol_beta=spot_vol_beta, manual_iv_shift=0.0
@@ -2621,12 +2774,10 @@ def evaluate_candidate(
         base_scalar, S_grid, pnl_real, spot, atm_geom
     )
 
-    # Coherent distribution metrics:
-    #   - physical_ev, modelled_pop, and expected_shortfall_5pct ALL integrate the EXACT SAME
-    #     realistic repriced curve (`pnl_real`, with spot_vol_beta, forward/dividend drift `rn_drift`,
-    #     and configured `sigma_phys = sigma_ref * rv_iv_ratio`).
-    #   - fair_ev_rn is reported as a separate risk-neutral benchmark (beta=0, sigma_ref, rn_drift).
-    #   - At beta=0.0 and rv_iv_ratio=1.0, physical_ev == fair_ev_rn identically.
+    # Dual distribution metrics:
+    #   - Fair_EV_RN: Risk-neutral lognormal on zero-slippage beta=0 curve (no-arbitrage bug check only).
+    #   - Physical_EV / modelled_pop / ES5%: Fat-Tailed Skewed Student-t (df=5, left skew=-0.35)
+    #     with volatility scaled by rv_iv_ratio on realistic curve (slippage + commissions + beta).
     rn_metrics = integrate_distribution_metrics(
         S_grid,
         pnl_rn,
@@ -2635,6 +2786,7 @@ def evaluate_candidate(
         T_eval,
         green_intervals,
         drift=rn_drift,
+        distribution="lognormal",
     )
     phys_metrics = integrate_distribution_metrics(
         S_grid,
@@ -2644,6 +2796,7 @@ def evaluate_candidate(
         T_eval,
         green_intervals,
         drift=rn_drift,
+        distribution="skew_t",
     )
 
     fair_ev_rn = rn_metrics["ev"]
@@ -2787,7 +2940,55 @@ def evaluate_candidate(
         net_vanna=net_vanna,
         net_wvega=net_wvega,
         robust_policy=robust_policy,
+        green_sigma_sym=green_sigma_sym,
     )
+
+    # Structured Exit Plan aligned with live tent management:
+    #   1) 25% profit take (of core tent peak profit inside +-1.5 sigma) + estimated days at ATM to hit it
+    #   2) Peak / most favorable tent horizon (auto-discovered optimal hold days)
+    #   3) Breakeven proximity exit guards (80% of distance from spot to lower/upper BE)
+    tent_core_mask = (S_grid >= spot - 1.5 * sd_move) & (S_grid <= spot + 1.5 * sd_move)
+    tent_peak_profit = float(np.max(pnl_real[tent_core_mask])) if np.any(tent_core_mask) else max_profit
+    target_25_usd = max(0.0, 0.25 * max(tent_peak_profit, pnl_atm, 0.0))
+    est_days_to_25: Optional[float] = None
+    if target_25_usd > 1.0 and front_dte > 0.1:
+        S_spot_arr = np.array([spot], dtype=float)
+        prev_t = 0.0
+        prev_p = float(
+            price_structure_grid(
+                clean_legs, spot, S_spot_arr, 0.0, curve=curve, spot_vol_beta=spot_vol_beta
+            )[0]
+        )
+        n_probes = 12
+        for step_i in range(1, n_probes + 1):
+            t_probe = front_dte * (step_i / n_probes)
+            p_probe = float(
+                price_structure_grid(
+                    clean_legs, spot, S_spot_arr, t_probe, curve=curve, spot_vol_beta=spot_vol_beta
+                )[0]
+            )
+            if p_probe >= target_25_usd:
+                if p_probe > prev_p + 1e-6 and prev_p < target_25_usd:
+                    frac = (target_25_usd - prev_p) / (p_probe - prev_p)
+                    est_days_to_25 = prev_t + frac * (t_probe - prev_t)
+                else:
+                    est_days_to_25 = t_probe
+                break
+            prev_t, prev_p = t_probe, p_probe
+    exit_plan = {
+        "mode": "auto_peak_tent" if auto_hold else "fixed_hold",
+        "optimal_hold_days": round(eval_days, 2),
+        "front_dte": round(front_dte, 2),
+        "profit_target_25_usd": round(target_25_usd, 2),
+        "profit_target_25_roc_pct": round((target_25_usd / max(capital, 50.0)) * 100.0, 2),
+        "est_days_to_25pct": round(est_days_to_25, 2) if est_days_to_25 is not None else None,
+        "peak_tent_pnl_atm": round(pnl_atm if auto_hold else max(pnl_atm, peak_atm_est), 2),
+        "peak_tent_sigma_sym": round(green_sigma_sym if auto_hold else max(green_sigma_sym, peak_sym_sd_est), 2),
+        "breakeven_exit_lower": round(spot - 0.80 * (spot - lower_be), 2) if lower_be is not None else None,
+        "breakeven_exit_upper": round(spot + 0.80 * (upper_be - spot), 2) if upper_be is not None else None,
+        "lower_be": lower_be,
+        "upper_be": upper_be,
+    }
 
     audit_bonus = (
         14.0 if audit["overall"] == "PASS" else (0.0 if audit["overall"] == "WARN" else -35.0)
@@ -2920,6 +3121,8 @@ def evaluate_candidate(
         "net_wvega": round(net_wvega, 2),
         "score": round(float(score), 2),
         "eval_days": round(eval_days, 4),
+        "auto_hold": bool(auto_hold),
+        "exit_plan": exit_plan,
         "audit": audit,
         "_raw_legs": clean_legs,
     }

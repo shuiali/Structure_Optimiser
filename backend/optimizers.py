@@ -1,29 +1,22 @@
 """
-Free-Form Multi-Expiration Dual-Surface MILP Discovery Engine.
+UPGRADE v3.3 — True SPX VRP-MILP Wide-Tent Engine & 3-Exp Desk Family Discovery.
 
-Goal: discover creative, unrestricted multi-expiration defined-risk option structures (3 to 8 legs
-across 2 to 4 expirations — ratio butterflies, broken-wing diagonals, split-strike calendars,
-flyagonals, and exotic term hybrids, NOT just plain iron condors) whose connected profit zone
-around ATM is genuinely GREEN on BOTH sides out to +-1 sigma .. +-2 sigma+.
-
-Key Mathematical Principles
----------------------------
-1. **Unrestricted Multi-Expiration Search**:
-   Every MILP solve operates over a multi-expiration pool (2-exp and 3-exp tenors spanning front,
-   mid, and back expirations) with dense call + put strikes across +-2.5 sigma, 3 to 8 legs, free
-   integer ratios up to `max_leg_qty`, and NO artificial theta/gamma/wvega walls.
-2. **Genuine Two-Sided Dual-Surface Band (Zero Mirages)**:
-   For fixed market inputs, single-leg P&L columns from `price_structure_grid` make structure P&L
-   EXACTLY linear in leg quantities. Two-sided band constraints enforce `PnL >= margin` on BOTH
-   downside AND upside around ATM under BOTH realistic `spot_vol_beta` AND flat-IV `beta = 0.0`,
-   while EV uses the neutral `beta = 0.0` surface so the solver can never game spot-vol beta.
-3. **Soft Rolling-Time & IV-Shock Objectives**:
-   Half-hold (`t/2`) rolling greenness and `+-3%` IV-shock resilience are rewarded softly in the
-   objective rather than imposed as rigid infeasibility walls, preserving creative multi-exp
-   structures while strongly promoting rolling-time green bands.
-4. **Thread-Safe Sequential HiGHS Execution**:
-   Avoids running `scipy.optimize.milp` inside a `ThreadPoolExecutor` (which triggers CPython's
-   non-thread-safe `warnings.catch_warnings` corruption).
+Discovers and benchmarks defined-risk multi-expiration neutral wide-tent structures:
+  1. **True SPX VRP-MILP Engine (HiGHS)**:
+     - Optimizes directly on the Fat-Tailed Skewed Student-t SPX VRP distribution
+       (df=5, left skew=-0.35, two-way forward-variance conservation, realistic slippage +
+       commissions, and asset-class spot-vol beta).
+     - Clean 36-48 contract grid across 3 expirations (T1 ~3-14d / T2 ~18-25d / T3 ~30-45d,
+       6-8 strikes per side spanning +-2.5 sigma).
+     - 4 to 8 legs (q in {0, 1, 2}), strict per-expiration cumulative defined risk.
+     - Hard constraints: |Net_Delta| <= 6 shares, Net_Volga >= 0 preference, hard wide core
+       floor >= +0.5% of max_loss_cap across +-1.4 sigma, hard dual-direction +-3% IV survival
+       at ATM, and max stress loss cap (user max_capital or 2.0x ATM straddle width).
+  2. **3-Exp IC + Dual-Calendar (8 legs, T1/T2/T3)** & **3-Exp Dual-BWB** Desk Families
+     competing head-to-head with VRP-MILP, Flyagonal, Flydagonal, and Double Diagonals.
+  3. **Auto Peak-Tent Horizon**: When `hold_days` is omitted or <= 0, automatically targets
+     front DTE 3-14d and selects the most favorable tent horizon per candidate alongside
+     structured 25% profit target, peak tent, and breakeven-proximity exit rules.
 """
 
 from __future__ import annotations
@@ -39,30 +32,33 @@ from .pricing import (
     ForwardCurve,
     OptionContract,
     evaluate_candidate,
-    norm_pdf,
     price_structure_grid,
     resolve_reference_atm_iv_and_drift,
+    skew_t_pdf,
+    verify_cumulative_defined_risk,
 )
 
 AUDIT_TIER = {"PASS": 0, "WARN": 1, "FAIL": 2}
 ELIGIBILITY_TIER = {"QUALIFIED": 0, "WARN": 1, "REJECTED": 2}
 VALID_RANK_MODES = ("balanced", "buffer", "expectancy", "score")
 
-DELTA_LIMIT_SHARES = 10.0  # |net delta| in underlying shares
-SIGMA_LADDER = (2.0, 1.5, 1.25, 1.0, 0.75)
-MAX_LEGS = 6
-MAX_TOTAL_CONTRACTS = 10
+DELTA_LIMIT_SHARES = 6.0  # Strict neutrality: |Net_Delta| <= 6 shares (+-0.06/sh)
+SIGMA_LADDER = (1.4, 1.2, 1.0, 0.75)
+MIN_LEGS = 4
+MAX_LEGS = 8
+MAX_LEG_QTY_DEFAULT = 2
+MAX_TOTAL_CONTRACTS = 12
 MIN_MARGIN_USD = 2.0
 
-# Dense symmetric two-sided scenario universe in units of sd_eval = spot * sigma_ref * sqrt(eval_days / 365)
-_U_BAND = np.round(np.linspace(-2.0, 2.0, 25), 6)
-_U_TAIL = np.array([-5.0, -3.5, -2.75, 2.75, 3.5, 5.0])
+# Symmetric spot grid in units of sd_eval = spot * sigma_ref * sqrt(eval_days / 365)
+_U_BAND = np.round(np.linspace(-2.0, 2.0, 15), 6)
+_U_TAIL = np.array([-4.5, -3.0, 3.0, 4.5])
 U_ALL = np.unique(np.concatenate([_U_BAND, _U_TAIL]))
-_U_HALF = np.round(np.linspace(-1.25, 1.25, 9), 6)
+_U_HALF = np.round(np.linspace(-1.2, 1.2, 5), 6)
 IV_SHOCK = 0.03
 
-_CALL_DELTAS = (0.65, 0.55, 0.45, 0.35, 0.25, 0.16, 0.10)
-_PUT_DELTAS = (-0.65, -0.55, -0.45, -0.35, -0.25, -0.16, -0.10)
+# 7 strikes per side across +-2.5 sigma -> up to 14 contracts/exp x 3 exps = 42 contracts (in 36-48 target)
+_STRIKE_SD_OFFSETS = (0.0, 0.40, 0.85, 1.25, 1.65, 2.05, 2.50)
 
 
 # =============================================================================
@@ -106,10 +102,11 @@ def merge_legs(raw: Sequence[Tuple[OptionContract, int]]) -> List[Tuple[OptionCo
 
 
 def new_search_diagnostics(expirations_loaded: int = 0) -> dict:
-    """Coverage + solver telemetry for the MILP engine."""
+    """Coverage + solver telemetry for the VRP-MILP & desk-family engine."""
     return {
         "expirations_loaded": int(expirations_loaded),
         "windows": [],
+        "families_tested": {},
         "candidates_generated": 0,
         "candidates_evaluated": 0,
         "rejected_by_reason": {},
@@ -154,11 +151,11 @@ def enrich_and_classify_candidate(
 ) -> dict:
     """
     Attaches derived metrics and an explicit constraint-first verdict:
-      QUALIFIED : ATM green, positive physical EV, two-sided green band >= `min_band_sigma`
+      QUALIFIED : ATM green, positive Fat-Tailed VRP Physical_EV, two-sided green band >= `min_band_sigma`
                   (and flat-IV beta=0 band >= 0.75 * min_band_sigma — never a spot-vol mirage),
-                  delta neutral, modelled POP >= 55%, and Truth Audit PASS.
+                  delta neutral (<= delta_limit), modelled POP >= 55%, and Truth Audit PASS.
       WARN      : valid defined-risk positive-ATM structure missing a soft criterion.
-      REJECTED  : red ATM core, negative EV, or hard audit FAIL.
+      REJECTED  : red ATM core, negative Physical_EV, or hard audit FAIL.
     """
     cap = max(float(cand.get("capital", 0.0)), 50.0)
     phys_ev = float(cand.get("physical_ev", cand.get("ev", 0.0)))
@@ -230,15 +227,17 @@ def _composite(r: dict) -> float:
     pop = float(r.get("modelled_pop", r.get("pop", 0.0)))
     ev_roc = float(np.clip((float(r.get("physical_ev", r.get("ev", 0.0))) / cap) * 100.0, -20.0, 40.0))
     iv_det = float(r.get("iv_deterioration", 0.0))
-    multi_exp_bonus = 4.0 if int(r.get("num_exps", 1)) >= 3 else (2.0 if int(r.get("num_exps", 1)) >= 2 else 0.0)
-    cap_pen = 5.0 * max(0.0, math.log10(cap / 500.0))
+    volga_bonus = 2.5 if float(r.get("net_volga", 0.0)) >= 0.0 else -1.5
+    multi_exp_bonus = 4.5 if int(r.get("num_exps", 1)) >= 3 else (2.0 if int(r.get("num_exps", 1)) >= 2 else 0.0)
+    cap_pen = 4.0 * max(0.0, math.log10(cap / 500.0))
     return (
         38.0 * eff_band
-        + 14.0 * roll_min
+        + 12.0 * roll_min
         + 0.45 * pop
-        + 2.4 * ev_roc
+        + 2.8 * ev_roc
+        + volga_bonus
         + multi_exp_bonus
-        - 0.8 * iv_det
+        - 0.7 * iv_det
         - cap_pen
     )
 
@@ -304,74 +303,137 @@ def mark_pareto_front(candidates: List[dict]) -> List[dict]:
 
 
 # =============================================================================
-# 2. MULTI-EXPIRATION WINDOWS & STRIKE POOLS
+# 2. 3-EXPIRATION WINDOWS & 36-48 CONTRACT +-2.5 SIGMA STRIKE POOLS
 # =============================================================================
 
-def _select_windows(exps: List[str], by_exp: Dict[str, List[OptionContract]], hold_days: float) -> List[List[str]]:
+def _closest_exp_by_dte(exps: Sequence[str], dte_map: Dict[str, float], target_dte: float, min_dte: float = 0.0) -> Optional[str]:
+    elig = [e for e in exps if dte_map[e] >= min_dte]
+    if not elig:
+        return None
+    return min(elig, key=lambda e: abs(dte_map[e] - target_dte))
+
+
+def _select_windows(
+    exps: List[str],
+    by_exp: Dict[str, List[OptionContract]],
+    hold_days: Optional[float],
+) -> List[List[str]]:
     """
-    Constructs rich 2-expiration and 3-expiration windows spanning front, mid, and back tenors
-    so the MILP discovers creative multi-expiration hybrids instead of trivial 1-exp iron condors.
+    Constructs clean 3-expiration (T1 / T2 / T3) windows prioritizing front expirations
+    in the 3-14 DTE sweet spot (~4-7d and ~10-14d) paired with mid (~18-25d) and back (~30-45d)
+    expirations, falling back gracefully to available expirations within user Min/Max DTE.
     """
     dte = {e: by_exp[e][0].dte for e in exps}
-    viable = [e for e in exps if dte[e] >= max(1.5, hold_days)] or list(exps)
+    auto_mode = hold_days is None or float(hold_days) <= 0.0
+    min_front = 2.5 if auto_mode else max(1.5, float(hold_days))
+    viable = [e for e in exps if dte[e] >= min_front] or list(exps)
     viable = sorted(viable, key=lambda e: dte[e])
+    front_pool = ([e for e in viable if 2.5 <= dte[e] <= 14.5] if auto_mode else viable) or viable
     n = len(viable)
 
     windows: List[List[str]] = []
     seen: set = set()
 
-    def add(w: List[str]) -> None:
-        ordered = sorted(list(dict.fromkeys(w)), key=lambda e: (dte[e], e))
+    def add(w: List[Optional[str]]) -> None:
+        cleaned = [e for e in w if e is not None]
+        ordered = sorted(list(dict.fromkeys(cleaned)), key=lambda e: (dte[e], e))
         key = tuple(ordered)
         if ordered and key not in seen:
             seen.add(key)
             windows.append(ordered)
 
-    if n >= 4:
-        add([viable[0], viable[1], viable[min(3, n - 1)]])            # Front 3-exp cluster
-        add([viable[0], viable[n // 2], viable[-1]])                   # Full-span 3-exp
-        add([viable[0], viable[2], viable[min(5, n - 1)]])             # Near-Mid 3-exp
-        add([viable[1], viable[n // 2], viable[-1]])                   # Swing 3-exp
-        add([viable[0], viable[min(2, n - 1)]])                        # Fast 2-exp
-        add([viable[0], viable[min(4, n - 1)]])                        # Mid 2-exp
-        add([viable[1], viable[min(4, n - 1)]])                        # Swing 2-exp
-    elif n == 3:
-        add([viable[0], viable[1], viable[2]])
-        add([viable[0], viable[1]])
-        add([viable[0], viable[2]])
+    if n >= 3:
+        # Canonical SPX VRP 3-exp triad: ~10d / ~20d / ~35-42d
+        t1_std = _closest_exp_by_dte(front_pool, dte, 10.0, min_dte=min_front)
+        t2_std = _closest_exp_by_dte(viable, dte, 21.0, min_dte=(dte[t1_std] + 3.0) if t1_std else min_front)
+        t3_std = _closest_exp_by_dte(viable, dte, 38.0, min_dte=(dte[t2_std] + 4.0) if t2_std else min_front)
+        add([t1_std, t2_std, t3_std])
+
+        # Fast-front 3-exp triad in 3-14d window: ~5-7d / ~14-18d / ~28-35d
+        t1_fast = _closest_exp_by_dte(front_pool, dte, 5.5, min_dte=min_front)
+        t2_fast = _closest_exp_by_dte(viable, dte, 16.0, min_dte=(dte[t1_fast] + 3.0) if t1_fast else min_front)
+        t3_fast = _closest_exp_by_dte(viable, dte, 32.0, min_dte=(dte[t2_fast] + 4.0) if t2_fast else min_front)
+        add([t1_fast, t2_fast, t3_fast])
+
+        # Swing 3-exp triad: ~14d / ~25d / furthest
+        t1_sw = _closest_exp_by_dte(front_pool, dte, 14.0, min_dte=min_front)
+        t2_sw = _closest_exp_by_dte(viable, dte, 25.0, min_dte=(dte[t1_sw] + 3.0) if t1_sw else min_front)
+        add([t1_sw, t2_sw, viable[-1]])
+
+        # Guarantee at least 3 distinct windows even on compact chains
+        if len(windows) < 3:
+            add([viable[0], viable[n // 2], viable[-1]])
+        if len(windows) < 3:
+            add([viable[0], viable[min(1, n - 1)], viable[-1]])
+        if len(windows) < 3:
+            add([viable[0], viable[-1]])
     elif n == 2:
         add([viable[0], viable[1]])
     else:
         add(viable)
 
-    return windows
+    return windows[:4]
+
+
+def _liquid_opts(opts: Sequence[OptionContract]) -> List[OptionContract]:
+    good = [
+        c
+        for c in opts
+        if c.bid > 0.0
+        and c.ask >= c.bid
+        and c.oi >= 50
+        and not (c.mid >= 1.0 and (c.ask - c.bid) > 0.50 and (c.ask - c.bid) / c.mid > 0.40)
+    ]
+    return good or [c for c in opts if c.bid > 0.0 and c.ask >= c.bid]
+
+
+def _pick_strike(
+    opts: Sequence[OptionContract],
+    right: str,
+    target_strike: float,
+) -> Optional[OptionContract]:
+    side = [c for c in opts if c.right == right]
+    if not side:
+        return None
+    return min(side, key=lambda c: (abs(c.strike - target_strike), abs(c.ask - c.bid)))
 
 
 def _build_pool(
     by_exp: Dict[str, List[OptionContract]],
     window: List[str],
+    spot: float,
+    curve: ForwardCurve,
 ) -> List[OptionContract]:
-    """Dense call + put strike pool around ATM across every expiration in the window."""
+    """
+    Builds a clean 36-48 contract grid across the window's expirations:
+    6-8 strikes per side spanning +-2.5 sigma around forward/spot.
+    """
     pool: List[OptionContract] = []
     seen: set = set()
+    # Adjust strikes per side so 3-exp windows stay cleanly in 36-48 contracts
+    offsets = _STRIKE_SD_OFFSETS if len(window) <= 3 else _STRIKE_SD_OFFSETS[:6]
+
     for e in window:
-        opts = [
-            c
-            for c in by_exp[e]
-            if c.bid > 0.0
-            and c.ask >= c.bid
-            and c.oi >= 50
-            and not (c.ask - c.bid > 0.05 and (c.ask - c.bid) / max(c.mid, 0.05) > 0.22)
-        ]
-        for right, tds in (("C", _CALL_DELTAS), ("P", _PUT_DELTAS)):
+        opts = _liquid_opts(by_exp[e])
+        if not opts:
+            continue
+        info = curve.by_exp.get(e)
+        dte = max(opts[0].dte, 0.5)
+        atm_iv = info.atm_iv if (info is not None and info.atm_iv > 0.02) else float(np.mean([c.iv for c in opts]))
+        sd_exp = max(spot * atm_iv * math.sqrt(dte / 365.0), spot * 0.008)
+        ref_center = info.forward if (info is not None and info.forward > 0) else spot
+
+        for right, sign in (("C", +1.0), ("P", -1.0)):
             side = [c for c in opts if c.right == right]
             if not side:
                 continue
-            for td in tds:
-                best = min(side, key=lambda c: abs(c.delta - td))
+            for m in offsets:
+                tgt_k = max(0.5, ref_center + sign * m * sd_exp)
+                best = min(side, key=lambda c: abs(c.strike - tgt_k))
                 if best.symbol not in seen:
                     seen.add(best.symbol)
                     pool.append(best)
+
     return pool
 
 
@@ -385,7 +447,7 @@ def _unit_columns(
     front_ref: Tuple[float, float],
     iv_shift: float = 0.0,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Exact single-leg P&L columns (buy / sell) from the canonical pricer."""
+    """Exact single-leg P&L columns (buy / sell) from the canonical pricer (incl. slippage + commissions)."""
     n = len(pool)
     m_buy = np.empty((len(S), n))
     m_sell = np.empty((len(S), n))
@@ -405,7 +467,7 @@ def _unit_columns(
 
 
 # =============================================================================
-# 3. FREE-FORM MULTI-EXPIRATION TWO-SIDED MILP
+# 3. TRUE SPX VRP-MILP WIDE-TENT ENGINE (HIGHS)
 # =============================================================================
 
 def _status_str(code: int) -> str:
@@ -416,19 +478,19 @@ def search_milp_structures(
     by_exp: Dict[str, List[OptionContract]],
     spot: float,
     curve: ForwardCurve,
-    hold_days: float,
+    hold_days: Optional[float],
     beta: float,
     max_cap: float,
-    rv_iv_ratio: float = 0.90,
+    rv_iv_ratio: float = 0.80,
     robust_policy: str = "iv_robust",
-    max_leg_qty: int = 3,
+    max_leg_qty: int = MAX_LEG_QTY_DEFAULT,
     max_total_contracts: int = MAX_TOTAL_CONTRACTS,
     diagnostics: Optional[dict] = None,
     min_band_sigma: float = 1.0,
     rank_mode: str = "balanced",
-    time_budget_sec: float = 18.0,
-    per_solve_sec: float = 0.85,
-    mip_gap: float = 0.04,
+    time_budget_sec: float = 16.0,
+    per_solve_sec: float = 4.0,
+    mip_gap: float = 0.03,
     sigma_ladder: Sequence[float] = SIGMA_LADDER,
 ) -> List[dict]:
     exps = list(by_exp.keys())
@@ -437,20 +499,25 @@ def search_milp_structures(
 
     t_start = time.perf_counter()
     deadline = t_start + float(time_budget_sec)
-    q_max = max(1, min(10, int(max_leg_qty)))
+    # Section 3: q in {0, 1, 2} for VRP-MILP (respecting lower user cap if 1)
+    q_max = max(1, min(2, int(max_leg_qty)))
+    auto_hold = hold_days is None or float(hold_days) <= 0.0
     enforce_dual_surface = abs(beta) > 1e-6
     windows = _select_windows(exps, by_exp, hold_days)
 
     proposals: List[Tuple[str, str, List[Tuple[OptionContract, int]]]] = []
     seen_sigs: set = set()
 
-    for win in windows:
-        if time.perf_counter() > deadline:
+    for w_idx, win in enumerate(windows):
+        now_t = time.perf_counter()
+        if now_t > deadline:
             if diagnostics is not None:
                 diagnostics["milp_summary"]["budget_exhausted"] = True
             break
+        rem_wins = max(1, len(windows) - w_idx)
+        win_deadline = min(deadline, now_t + max(1.2, (deadline - now_t) / rem_wins))
 
-        pool = _build_pool(by_exp, win)
+        pool = _build_pool(by_exp, win, spot, curve)
         N = len(pool)
         if N < 6:
             continue
@@ -461,7 +528,12 @@ def search_milp_structures(
             continue
         front_c = min(front_cs, key=lambda c: abs(c.strike - spot))
         front_dte = front_c.dte
-        eval_days = min(max(hold_days, 0.25), front_dte)
+        if auto_hold:
+            # Target mature tent (~78% of front DTE, or expiry on very short <=4d fronts)
+            eval_days = front_dte if front_dte <= 4.0 else min(front_dte, max(2.5, 0.78 * front_dte))
+        else:
+            eval_days = min(max(float(hold_days), 0.25), front_dte)
+
         info_f = curve.by_exp.get(front_exp)
         front_atm = (
             info_f.atm_iv
@@ -470,6 +542,16 @@ def search_milp_structures(
         )
         front_ref = (front_dte, front_atm)
 
+        # Sensible Max Stress Loss Cap: user max_capital OR 2.0x ATM straddle width when unlimited
+        front_all_c = [c for c in by_exp[front_exp] if c.right == "C"]
+        front_all_p = [c for c in by_exp[front_exp] if c.right == "P"]
+        atm_c = min(front_all_c, key=lambda c: abs(c.strike - spot)) if front_all_c else front_c
+        atm_p = min(front_all_p, key=lambda c: abs(c.strike - spot)) if front_all_p else front_c
+        straddle_usd = max((atm_c.mid + atm_p.mid) * 100.0, spot * 0.015 * 100.0)
+        loss_cap = float(max_cap) if max_cap > 0 else max(600.0, 2.0 * straddle_usd)
+        # Hard Wide Core Floor: +0.5% of max_loss_cap (with safe minimum $2)
+        core_floor_usd = max(MIN_MARGIN_USD, 0.005 * loss_cap)
+
         sigma_ref, rn_drift = resolve_reference_atm_iv_and_drift([(front_c, 1)], spot, curve, eval_days)
         sigma_phys = float(min(1.5, max(0.04, sigma_ref * max(0.25, rv_iv_ratio))))
         T_eval = max(eval_days, 0.05) / 365.0
@@ -477,13 +559,14 @@ def search_milp_structures(
 
         S_all = np.maximum(0.5, spot + U_ALL * sd_eval)
         K = len(S_all)
+        idx_atm = int(np.argmin(np.abs(S_all - spot)))
 
         h_half = max(eval_days * 0.5, 0.05)
         sd_half = spot * sigma_ref * math.sqrt(h_half / 365.0)
         S_half = np.maximum(0.5, spot + _U_HALF * sd_half)
         Kh = len(S_half)
 
-        # Exact single-leg columns for realistic beta & flat-IV beta=0
+        # Exact single-leg columns for realistic beta (with slippage + commissions) & flat-IV beta=0
         Mb_r, Ms_r = _unit_columns(pool, spot, curve, S_all, eval_days, beta, front_ref)
         if enforce_dual_surface:
             Mb_0, Ms_0 = _unit_columns(pool, spot, curve, S_all, eval_days, 0.0, front_ref)
@@ -491,26 +574,31 @@ def search_milp_structures(
             Mb_0, Ms_0 = Mb_r, Ms_r
         Mb_h, Ms_h = _unit_columns(pool, spot, curve, S_half, h_half, beta, front_ref)
 
-        # Arbitrage-free beta=0 EV so solver NEVER games spot-vol beta
+        # Fat-Tailed Skewed Student-t SPX VRP distribution weights (df=5, left skew=-0.35)
         zz = (np.log(S_all / spot) - (rn_drift - 0.5 * sigma_phys**2) * T_eval) / (
             sigma_phys * math.sqrt(T_eval)
         )
-        pw = norm_pdf(zz) / S_all
-        pw = pw / np.sum(pw)
-        ev_b = pw @ Mb_0
-        ev_s = pw @ Ms_0
+        # Trapezoidal integration spacing on non-uniform U_ALL grid
+        dS_w = np.gradient(S_all)
+        pw = np.maximum(0.0, dS_w * skew_t_pdf(zz) / (S_all * sigma_phys * math.sqrt(T_eval)))
+        pw_sum = float(np.sum(pw))
+        pw = pw / pw_sum if pw_sum > 0 else np.full(K, 1.0 / K)
+        # Optimize directly on realistic Fat-Tailed SPX VRP distribution
+        ev_b = pw @ Mb_r
+        ev_s = pw @ Ms_r
 
+        # Dual-direction +-3% parallel IV columns at ATM (and +-1 sigma for soft resilience)
         S_iv = np.array([max(0.5, spot - sd_eval), spot, spot + sd_eval], dtype=float)
-        Mb_up, Ms_up = _unit_columns(pool, spot, curve, S_iv, eval_days, 0.0, front_ref, iv_shift=+IV_SHOCK)
-        Mb_dn, Ms_dn = _unit_columns(pool, spot, curve, S_iv, eval_days, 0.0, front_ref, iv_shift=-IV_SHOCK)
+        Mb_up, Ms_up = _unit_columns(pool, spot, curve, S_iv, eval_days, beta, front_ref, iv_shift=+IV_SHOCK)
+        Mb_dn, Ms_dn = _unit_columns(pool, spot, curve, S_iv, eval_days, beta, front_ref, iv_shift=-IV_SHOCK)
 
-        # Variables: qp(N), qm(N), zb(N), zs(N), t(1), L(1), u_h(Kh), u_iv(6)
-        nv = 4 * N + 2 + Kh + 6
+        # Variables: qp(N), qm(N), zb(N), zs(N), t(1), L(1), u_volga(1), u_h(Kh), u_iv(6)
+        nv = 4 * N + 3 + Kh + 6
         iqp, iqm = slice(0, N), slice(N, 2 * N)
         izb, izs = slice(2 * N, 3 * N), slice(3 * N, 4 * N)
-        it, iL = 4 * N, 4 * N + 1
-        iuh = slice(4 * N + 2, 4 * N + 2 + Kh)
-        iuiv = slice(4 * N + 2 + Kh, nv)
+        it, iL, iuvolga = 4 * N, 4 * N + 1, 4 * N + 2
+        iuh = slice(4 * N + 3, 4 * N + 3 + Kh)
+        iuiv = slice(4 * N + 3 + Kh, nv)
 
         integrality = np.zeros(nv)
         integrality[: 4 * N] = 1
@@ -521,7 +609,7 @@ def search_milp_structures(
         ub[izb] = 1.0
         ub[izs] = 1.0
         lb[it] = MIN_MARGIN_USD
-        ub[iL] = max_cap if max_cap > 0 else 8000.0
+        ub[iL] = loss_cap
 
         base_rows: List[np.ndarray] = []
         base_lb: List[float] = []
@@ -540,12 +628,12 @@ def search_milp_structures(
             r = np.zeros(nv); r[N + i] = 1.0; r[3 * N + i] = -1.0; add_row(r, 0.0, np.inf)
             r = np.zeros(nv); r[2 * N + i] = 1.0; r[3 * N + i] = 1.0; add_row(r, -np.inf, 1.0)
 
-        # 2. Practical executability: 3..MAX_LEGS legs (<=6), total contracts <= max_total_contracts (<=10)
-        r = np.zeros(nv); r[izb] = 1.0; r[izs] = 1.0; add_row(r, 3.0, float(MAX_LEGS))
+        # 2. Legs & Qty: 4 to 8 legs, at least 1 long & 1 short, total contracts <= max_total_contracts
+        r = np.zeros(nv); r[izb] = 1.0; r[izs] = 1.0; add_row(r, float(MIN_LEGS), float(MAX_LEGS))
         r = np.zeros(nv); r[izb] = 1.0; add_row(r, 1.0, np.inf)
         r = np.zeros(nv); r[izs] = 1.0; add_row(r, 1.0, np.inf)
         r_tot = np.zeros(nv); r_tot[iqp] = 1.0; r_tot[iqm] = 1.0
-        add_row(r_tot, 2.0, float(max(4, int(max_total_contracts))))
+        add_row(r_tot, float(MIN_LEGS), float(max(8, int(max_total_contracts))))
 
         # 3. Genuine multi-expiration structure when window has >= 2 expiries (front short + back long)
         if len(win) >= 2:
@@ -559,7 +647,7 @@ def search_milp_structures(
             add_row(rf_s, 1.0, np.inf)
             add_row(rb_l, 1.0, np.inf)
 
-        # 4. Per-expiry cumulative defined risk + cap excess net longs at <= 2/side (clean realistic wings)
+        # 4. Strict per-expiration cumulative defined risk (cum_C >= 0, cum_P >= 0 at EVERY expiration)
         for idx_e, e in enumerate(win):
             rc = np.zeros(nv)
             rp = np.zeros(nv)
@@ -571,77 +659,101 @@ def search_milp_structures(
             add_row(rc, 0.0, 2.0 if idx_e == 0 else np.inf)
             add_row(rp, 0.0, 2.0 if idx_e == 0 else np.inf)
 
-        # 5. Neutral delta envelope (+-10 shares) & optional max_cap debit bound
+        # 5. Strict Neutrality: |Net_Delta| <= 6.0 shares (+-0.06 per share)
         rd = np.zeros(nv)
         for i, c in enumerate(pool):
             rd[i], rd[N + i] = c.delta * 100.0, -c.delta * 100.0
         add_row(rd, -DELTA_LIMIT_SHARES, DELTA_LIMIT_SHARES)
 
-        if max_cap > 0:
-            r_deb = np.zeros(nv)
-            for i, c in enumerate(pool):
-                r_deb[i] = c.mid * 100.0
-                r_deb[N + i] = -c.mid * 100.0
-            add_row(r_deb, -np.inf, max_cap)
+        # 6. Positive Vol Convexity preference: Net_Volga + u_volga >= 0 (heavily penalized if negative)
+        rvg = np.zeros(nv)
+        for i, c in enumerate(pool):
+            rvg[i], rvg[N + i] = c.volga * 100.0, -c.volga * 100.0
+        rvg[iuvolga] = 1.0
+        add_row(rvg, 0.0, np.inf)
 
-        # 6. Worst-loss tail epigraph across BOTH surfaces
+        # Optional debit bound against loss_cap
+        r_deb = np.zeros(nv)
+        for i, c in enumerate(pool):
+            r_deb[i] = c.mid * 100.0
+            r_deb[N + i] = -c.mid * 100.0
+        add_row(r_deb, -np.inf, loss_cap)
+
+        # 7. Max Stress Loss Cap epigraph across BOTH surfaces: PnL_k + L_max >= 0
         for k in range(K):
             r1 = np.zeros(nv); r1[iqp] = Mb_r[k]; r1[iqm] = Ms_r[k]; r1[iL] = 1.0; add_row(r1, 0.0, np.inf)
             if enforce_dual_surface:
                 r2 = np.zeros(nv); r2[iqp] = Mb_0[k]; r2[iqm] = Ms_0[k]; r2[iL] = 1.0; add_row(r2, 0.0, np.inf)
 
-        # 7. Soft rolling half-hold shortfall rows (rewards green at t/2 without killing multi-exp combos)
+        # 8. Soft rolling half-hold shortfall rows
         for k in range(Kh):
-            r = np.zeros(nv); r[iqp] = Mb_h[k]; r[iqm] = Ms_h[k]; r[4 * N + 2 + k] = 1.0; add_row(r, 0.0, np.inf)
+            r = np.zeros(nv); r[iqp] = Mb_h[k]; r[iqm] = Ms_h[k]; r[4 * N + 3 + k] = 1.0; add_row(r, 0.0, np.inf)
 
-        # 8. Soft +-3% IV-shock shortfall rows around ATM and +-1 sigma
+        # 9. Soft +-3% IV shortfall rows around +-1 sigma & ATM
         for idx_s, (Mbv, Msv) in enumerate(((Mb_up, Ms_up), (Mb_dn, Ms_dn))):
             for j in range(3):
                 r = np.zeros(nv)
                 r[iqp] = Mbv[j]
                 r[iqm] = Msv[j]
-                r[4 * N + 2 + Kh + idx_s * 3 + j] = 1.0
+                r[4 * N + 3 + Kh + idx_s * 3 + j] = 1.0
                 add_row(r, 0.0, np.inf)
 
         A_base = np.vstack(base_rows)
         lb_base = np.array(base_lb)
         ub_base = np.array(base_ub)
 
+        # Hard Dual-Direction IV Survival rows at ATM: PnL(ATM, +3% IV) >= 1.0 AND PnL(ATM, -3% IV) >= 1.0
+        r_iv_up_atm = np.zeros(nv); r_iv_up_atm[iqp] = Mb_up[1]; r_iv_up_atm[iqm] = Ms_up[1]
+        r_iv_dn_atm = np.zeros(nv); r_iv_dn_atm[iqp] = Mb_dn[1]; r_iv_dn_atm[iqm] = Ms_dn[1]
+
         win_label = "+".join(f"{by_exp[e][0].dte:.0f}d" for e in win)
         if diagnostics is not None:
             diagnostics["windows"].append({"window": win_label, "pool": N, "eval_days": round(eval_days, 3)})
 
-        # ---- Descend two-sided sigma ladder until widest feasible +-z sigma band is found ----
+        # ---- Descend sigma ladder starting at +-1.4 sigma (Hard Wide Core Floor + Hard +-3% IV) ----
         prior_supports: List[List[int]] = []
-        iv_weight_mult = 0.25 if robust_policy == "long_vol_convexity" else 1.0
+        iv_weight_mult = 0.35 if robust_policy == "long_vol_convexity" else 1.0
+        volga_pen = 8.0 if robust_policy == "long_vol_convexity" else 3.5
 
         for z in sigma_ladder:
-            if time.perf_counter() > deadline:
-                if diagnostics is not None:
+            if time.perf_counter() > win_deadline:
+                if time.perf_counter() > deadline and diagnostics is not None:
                     diagnostics["milp_summary"]["budget_exhausted"] = True
                 break
 
             sel = np.where(np.abs(U_ALL) <= z + 1e-9)[0]
             brows: List[np.ndarray] = []
+            blb: List[float] = []
             for k in sel:
-                r1 = np.zeros(nv); r1[iqp] = Mb_r[k]; r1[iqm] = Ms_r[k]; r1[it] = -1.0; brows.append(r1)
+                # Hard Wide Core Floor on realistic surface: PnL_k >= t
+                r1 = np.zeros(nv); r1[iqp] = Mb_r[k]; r1[iqm] = Ms_r[k]; r1[it] = -1.0
+                brows.append(r1); blb.append(0.0)
                 if enforce_dual_surface:
-                    r2 = np.zeros(nv); r2[iqp] = Mb_0[k]; r2[iqm] = Ms_0[k]; r2[it] = -1.0; brows.append(r2)
+                    # Dual-surface anti-mirage guard on beta=0 surface (non-negative inside core)
+                    r2 = np.zeros(nv); r2[iqp] = Mb_0[k]; r2[iqm] = Ms_0[k]
+                    brows.append(r2); blb.append(0.0)
+
+            # Enforce hard dual-direction +-3% IV survival at ATM
+            brows.append(r_iv_up_atm); blb.append(1.0)
+            brows.append(r_iv_dn_atm); blb.append(1.0)
 
             A_band = np.vstack([A_base, np.vstack(brows)])
-            lb_band = np.concatenate([lb_base, np.zeros(len(brows))])
+            lb_band = np.concatenate([lb_base, np.array(blb)])
             ub_band = np.concatenate([ub_base, np.full(len(brows), np.inf)])
 
+            # Target +0.5% of loss_cap floor on primary +-1.4 sigma pass; gracefully relax floor if needed on narrow bands
+            lb_z = lb.copy()
+            lb_z[it] = core_floor_usd if z >= 1.2 else MIN_MARGIN_USD
+
             profiles = [
-                ("Wide-Tent", 0.45, 1.0, 0.9, 0.5 * iv_weight_mult, 0.15, False),
-                ("High-EV", 1.60, 0.2, 0.6, 0.5 * iv_weight_mult, 0.12, False),
-                ("3Exp-Hybrid", 0.85, 0.6, 1.2, 1.0 * iv_weight_mult, 0.15, len(win) >= 3),
+                ("VRP-WideTent", 1.35, 0.85, 0.8, 0.45 * iv_weight_mult, 0.08, False),
+                ("VRP-3Exp", 1.10, 0.65, 1.0, 0.65 * iv_weight_mult, 0.08, len(win) >= 3),
             ]
             hit_z = False
             for prof_name, w_ev, w_t, w_h, w_iv, w_L, force_3e in profiles:
-                if time.perf_counter() > deadline:
+                if time.perf_counter() > win_deadline:
                     break
-                if prof_name != "Wide-Tent" and not hit_z:
+                if prof_name != "VRP-WideTent" and not hit_z:
                     break
 
                 co = np.zeros(nv)
@@ -649,10 +761,11 @@ def search_milp_structures(
                 co[iqm] = -w_ev * ev_s
                 co[it] = -w_t
                 co[iL] = w_L
+                co[iuvolga] = volga_pen
                 co[iuh] = w_h / Kh
                 co[iuiv] = w_iv
-                co[izb] = 0.8
-                co[izs] = 0.8
+                co[izb] = 0.6
+                co[izs] = 0.6
 
                 ex_r: List[np.ndarray] = []
                 ex_l: List[float] = []
@@ -665,10 +778,6 @@ def search_milp_structures(
                                 r[2 * N + i] = 1.0
                                 r[3 * N + i] = 1.0
                         ex_r.append(r); ex_l.append(1.0); ex_u.append(np.inf)
-                else:
-                    # Standard profiles cap at 5 legs (6 max reserved for 3-Exp hybrids)
-                    r_leg5 = np.zeros(nv); r_leg5[izb] = 1.0; r_leg5[izs] = 1.0
-                    ex_r.append(r_leg5); ex_l.append(3.0); ex_u.append(5.0)
                 for sup in prior_supports[-2:]:
                     r = np.zeros(nv)
                     for idx in sup:
@@ -684,11 +793,15 @@ def search_milp_structures(
                     Au, lbu, ubu = A_band, lb_band, ub_band
 
                 t0 = time.perf_counter()
-                rem_budget = max(0.25, min(float(per_solve_sec), deadline - t0))
+                rem_win = max(0.35, win_deadline - t0)
+                rem_budget = min(float(per_solve_sec), rem_win)
+                if prof_name == "VRP-WideTent" and z >= 1.4 and len(sigma_ladder) > 1:
+                    # Reserve half of this window's slice in case z=1.4 needs to descend to z=1.2/1.0
+                    rem_budget = min(rem_budget, max(0.55, 0.55 * rem_win))
                 sol = milp(
                     c=co,
                     integrality=integrality,
-                    bounds=Bounds(lb, ub),
+                    bounds=Bounds(lb_z, ub),
                     constraints=LinearConstraint(Au, lbu, ubu),
                     options={
                         "time_limit": rem_budget,
@@ -702,6 +815,29 @@ def search_milp_structures(
                 raw_gap = getattr(sol, "mip_gap", None)
                 gap = float(raw_gap) if raw_gap is not None and math.isfinite(float(raw_gap)) else None
                 has_x = sol.x is not None
+
+                # Only retry relaxed floor if proven INFEASIBLE (never double-spend TIME_LIMIT)
+                if (not has_x) and status == "INFEASIBLE" and lb_z[it] > MIN_MARGIN_USD + 1e-6 and time.perf_counter() < win_deadline:
+                    lb_rel = lb_z.copy()
+                    lb_rel[it] = MIN_MARGIN_USD
+                    rem_b2 = max(0.35, min(float(per_solve_sec) * 0.4, win_deadline - time.perf_counter()))
+                    sol = milp(
+                        c=co,
+                        integrality=integrality,
+                        bounds=Bounds(lb_rel, ub),
+                        constraints=LinearConstraint(Au, lbu, ubu),
+                        options={
+                            "time_limit": rem_b2,
+                            "mip_rel_gap": float(mip_gap),
+                            "presolve": True,
+                            "disp": False,
+                        },
+                    )
+                    status_code = int(getattr(sol, "status", -1))
+                    status = _status_str(status_code)
+                    raw_gap = getattr(sol, "mip_gap", None)
+                    gap = float(raw_gap) if raw_gap is not None and math.isfinite(float(raw_gap)) else None
+                    has_x = sol.x is not None
 
                 if diagnostics is not None:
                     ms_ = diagnostics["milp_summary"]
@@ -728,7 +864,7 @@ def search_milp_structures(
                             "accepted": bool(has_x),
                         }
                     )
-                    if prof_name == "Wide-Tent":
+                    if prof_name == "VRP-WideTent":
                         zb = diagnostics["band_feasibility"].setdefault(f"{z:g}", {"solves": 0, "feasible": 0})
                         zb["solves"] += 1
                         zb["feasible"] += 1 if has_x else 0
@@ -786,28 +922,299 @@ def search_milp_structures(
 
 
 # =============================================================================
-# 4. TOP-LEVEL DISCOVERY ENTRY POINT
+# 4. 3-EXP IC + DUAL-CALENDAR, 3-EXP DUAL-BWB & DESK COMPETITORS
+# =============================================================================
+
+def _resolve_t1_t2_t3_triads(
+    by_exp: Dict[str, List[OptionContract]],
+    hold_days: Optional[float],
+) -> List[Tuple[str, str, str]]:
+    """Selects T1 (3-14d, preferring 8-14d) / T2 (18-25d) / T3 (30-45d) triads for 3-exp desk families."""
+    exps = sorted(by_exp.keys(), key=lambda e: by_exp[e][0].dte)
+    if len(exps) < 3:
+        return []
+    dte = {e: by_exp[e][0].dte for e in exps}
+    auto_mode = hold_days is None or float(hold_days) <= 0.0
+    min_f = 2.5 if auto_mode else max(1.5, float(hold_days))
+    viable = [e for e in exps if dte[e] >= min_f] or exps
+    front_pool = ([e for e in viable if 2.5 <= dte[e] <= 14.5] if auto_mode else viable) or viable
+
+    triads: List[Tuple[str, str, str]] = []
+    seen: set = set()
+    for t1_tgt, t2_tgt, t3_tgt in ((10.5, 21.0, 36.0), (7.0, 18.0, 32.0), (14.0, 24.0, 42.0)):
+        e1 = _closest_exp_by_dte(front_pool, dte, t1_tgt, min_dte=min_f)
+        if e1 is None:
+            continue
+        e2 = _closest_exp_by_dte(viable, dte, t2_tgt, min_dte=dte[e1] + 3.0)
+        if e2 is None:
+            continue
+        e3 = _closest_exp_by_dte(viable, dte, t3_tgt, min_dte=dte[e2] + 4.0)
+        if e3 is None:
+            continue
+        key = (e1, e2, e3)
+        if key not in seen:
+            seen.add(key)
+            triads.append(key)
+
+    if not triads and len(viable) >= 3:
+        triads.append((viable[0], viable[len(viable) // 2], viable[-1]))
+    return triads
+
+
+def generate_3exp_ic_dual_calendar(
+    by_exp: Dict[str, List[OptionContract]],
+    spot: float,
+    curve: ForwardCurve,
+    hold_days: Optional[float] = None,
+) -> List[Tuple[str, str, List[Tuple[OptionContract, int]]]]:
+    """
+    Dedicated 3-Exp IC + Dual-Calendar generator (8 legs, T1/T2/T3):
+      - T1 (8-14d, or 3-14d): Wide Iron Condor (+-1.2 sigma to +-1.6 sigma shorts + outer wings)
+        harvesting front-week VRP.
+      - T2 / T3 (18-25d / 30-45d): Long OTM Put Calendar (-T2 / +T3 near lower IC short strike)
+        + Long OTM Call Calendar (-T2 / +T3 near upper IC short strike) as vol-convex tail & IV cushions.
+    """
+    proposals: List[Tuple[str, str, List[Tuple[OptionContract, int]]]] = []
+    triads = _resolve_t1_t2_t3_triads(by_exp, hold_days)
+
+    for e1, e2, e3 in triads[:2]:
+        o1, o2, o3 = _liquid_opts(by_exp[e1]), _liquid_opts(by_exp[e2]), _liquid_opts(by_exp[e3])
+        if not o1 or not o2 or not o3:
+            continue
+        d1, d2, d3 = o1[0].dte, o2[0].dte, o3[0].dte
+        info1 = curve.by_exp.get(e1)
+        iv1 = info1.atm_iv if (info1 is not None and info1.atm_iv > 0.02) else 0.18
+        sd1 = max(spot * iv1 * math.sqrt(max(d1, 1.0) / 365.0), spot * 0.01)
+
+        for short_sd in (1.2, 1.4, 1.6):
+            for wing_sd in (0.7, 1.1):
+                for ic_qty in (1, 2):
+                    p_short = _pick_strike(o1, "P", spot - short_sd * sd1)
+                    p_long = _pick_strike(o1, "P", spot - (short_sd + wing_sd) * sd1)
+                    c_short = _pick_strike(o1, "C", spot + short_sd * sd1)
+                    c_long = _pick_strike(o1, "C", spot + (short_sd + wing_sd) * sd1)
+                    if not (p_short and p_long and c_short and c_long):
+                        continue
+                    if not (p_long.strike < p_short.strike < c_short.strike < c_long.strike):
+                        continue
+
+                    kp_cal = p_short.strike
+                    kc_cal = c_short.strike
+                    p_cal_s = _pick_strike(o2, "P", kp_cal)
+                    p_cal_l = _pick_strike(o3, "P", p_cal_s.strike if p_cal_s else kp_cal)
+                    c_cal_s = _pick_strike(o2, "C", kc_cal)
+                    c_cal_l = _pick_strike(o3, "C", c_cal_s.strike if c_cal_s else kc_cal)
+                    if not (p_cal_s and p_cal_l and c_cal_s and c_cal_l):
+                        continue
+
+                    legs = merge_legs(
+                        [
+                            (p_long, ic_qty),
+                            (p_short, -ic_qty),
+                            (c_short, -ic_qty),
+                            (c_long, ic_qty),
+                            (p_cal_s, -1),
+                            (p_cal_l, 1),
+                            (c_cal_s, -1),
+                            (c_cal_l, 1),
+                        ]
+                    )
+                    if len(legs) == 8 and verify_cumulative_defined_risk(legs)[0]:
+                        ratio_tag = f"{ic_qty}xIC+1xCal" if ic_qty > 1 else "IC+Dual-Cal"
+                        lbl = f"3-Exp {ratio_tag} ±{short_sd:g}σ/{wing_sd:g}w ({int(round(d1))}/{int(round(d2))}/{int(round(d3))}d)"
+                        proposals.append((lbl, "ic_dual_calendar", legs))
+
+    return proposals
+
+
+def generate_3exp_dual_bwb(
+    by_exp: Dict[str, List[OptionContract]],
+    spot: float,
+    curve: ForwardCurve,
+    hold_days: Optional[float] = None,
+) -> List[Tuple[str, str, List[Tuple[OptionContract, int]]]]:
+    """
+    3-Exp Dual Broken-Wing Butterfly (T1/T2/T3):
+      - Front T1 short bodies (-2 Put at -body_sd, -2 Call at +body_sd) harvesting front VRP
+      - Mid T2 inner longs (+1 Put, +1 Call) + Back T3 outer protective wings (+1 Put, +1 Call)
+        providing positive volga convexity and 100% cumulative defined risk at every expiry.
+    """
+    proposals: List[Tuple[str, str, List[Tuple[OptionContract, int]]]] = []
+    triads = _resolve_t1_t2_t3_triads(by_exp, hold_days)
+
+    for e1, e2, e3 in triads[:2]:
+        o1, o2, o3 = _liquid_opts(by_exp[e1]), _liquid_opts(by_exp[e2]), _liquid_opts(by_exp[e3])
+        if not o1 or not o2 or not o3:
+            continue
+        d1, d2, d3 = o1[0].dte, o2[0].dte, o3[0].dte
+        info1 = curve.by_exp.get(e1)
+        iv1 = info1.atm_iv if (info1 is not None and info1.atm_iv > 0.02) else 0.18
+        sd1 = max(spot * iv1 * math.sqrt(max(d1, 1.0) / 365.0), spot * 0.01)
+
+        for body_sd in (1.0, 1.3):
+            for inner_w, outer_w in ((0.45, 0.90), (0.60, 1.20)):
+                p_mid = _pick_strike(o1, "P", spot - body_sd * sd1)
+                p_in = _pick_strike(o2, "P", spot - max(0.15, body_sd - inner_w) * sd1)
+                p_out = _pick_strike(o3, "P", spot - (body_sd + outer_w) * sd1)
+                c_mid = _pick_strike(o1, "C", spot + body_sd * sd1)
+                c_in = _pick_strike(o2, "C", spot + max(0.15, body_sd - inner_w) * sd1)
+                c_out = _pick_strike(o3, "C", spot + (body_sd + outer_w) * sd1)
+                if not (p_mid and p_in and p_out and c_mid and c_in and c_out):
+                    continue
+                if not (p_out.strike < p_mid.strike < p_in.strike < c_in.strike < c_mid.strike < c_out.strike):
+                    continue
+                legs = merge_legs(
+                    [
+                        (p_in, 1),
+                        (p_mid, -2),
+                        (p_out, 1),
+                        (c_in, 1),
+                        (c_mid, -2),
+                        (c_out, 1),
+                    ]
+                )
+                if len(legs) >= 6 and verify_cumulative_defined_risk(legs)[0]:
+                    lbl = f"3-Exp Dual-BWB ±{body_sd:g}σ ({int(round(d1))}/{int(round(d2))}/{int(round(d3))}d)"
+                    proposals.append((lbl, "dual_bwb_3exp", legs))
+
+    return proposals
+
+
+def generate_desk_competitors(
+    by_exp: Dict[str, List[OptionContract]],
+    spot: float,
+    curve: ForwardCurve,
+    hold_days: Optional[float] = None,
+) -> List[Tuple[str, str, List[Tuple[OptionContract, int]]]]:
+    """
+    Classic defined-risk neutral desk structures competing head-to-head with VRP-MILP
+    and 3-Exp IC + Dual-Calendar:
+      - Double Diagonals (4 legs, T1/T2)
+      - Flyagonal (5 legs, T1/T2: Call BWB + Put Diagonal)
+      - Flydagonal (6-8 legs, T1/T2/T3: Dual BWB / Double Diagonal hybrid)
+    """
+    proposals: List[Tuple[str, str, List[Tuple[OptionContract, int]]]] = []
+    exps = sorted(by_exp.keys(), key=lambda e: by_exp[e][0].dte)
+    if len(exps) < 2:
+        return proposals
+    dte = {e: by_exp[e][0].dte for e in exps}
+    auto_mode = hold_days is None or float(hold_days) <= 0.0
+    min_f = 2.5 if auto_mode else max(1.5, float(hold_days))
+    viable = [e for e in exps if dte[e] >= min_f] or exps
+    front_pool = ([e for e in viable if 2.5 <= dte[e] <= 14.5] if auto_mode else viable) or viable
+
+    # Build 2-exp pairs (T1 in 3-14d, T2 ~21-35d)
+    pairs: List[Tuple[str, str]] = []
+    seen_p: set = set()
+    for t1_tgt, t2_tgt in ((10.0, 28.0), (7.0, 21.0), (14.0, 35.0)):
+        e1 = _closest_exp_by_dte(front_pool, dte, t1_tgt, min_dte=min_f)
+        if not e1:
+            continue
+        e2 = _closest_exp_by_dte(viable, dte, t2_tgt, min_dte=dte[e1] + 4.0)
+        if e2 and (e1, e2) not in seen_p:
+            seen_p.add((e1, e2))
+            pairs.append((e1, e2))
+    if not pairs and len(viable) >= 2:
+        pairs.append((viable[0], viable[-1]))
+
+    for e1, e2 in pairs[:2]:
+        o1, o2 = _liquid_opts(by_exp[e1]), _liquid_opts(by_exp[e2])
+        if not o1 or not o2:
+            continue
+        d1, d2 = o1[0].dte, o2[0].dte
+        info1 = curve.by_exp.get(e1)
+        iv1 = info1.atm_iv if (info1 is not None and info1.atm_iv > 0.02) else 0.18
+        sd1 = max(spot * iv1 * math.sqrt(max(d1, 1.0) / 365.0), spot * 0.01)
+
+        # 1. Double Diagonals
+        for s_sd, l_sd in ((1.0, 1.4), (1.2, 1.6), (1.4, 1.9)):
+            ps = _pick_strike(o1, "P", spot - s_sd * sd1)
+            cs = _pick_strike(o1, "C", spot + s_sd * sd1)
+            pl = _pick_strike(o2, "P", spot - l_sd * sd1)
+            cl = _pick_strike(o2, "C", spot + l_sd * sd1)
+            if ps and cs and pl and cl and pl.strike <= ps.strike < cs.strike <= cl.strike:
+                legs = merge_legs([(ps, -1), (cs, -1), (pl, 1), (cl, 1)])
+                if len(legs) == 4 and verify_cumulative_defined_risk(legs)[0]:
+                    proposals.append(
+                        (f"Double Diagonal ±{s_sd:g}σ ({int(round(d1))}/{int(round(d2))}d)", "double_diagonal", legs)
+                    )
+
+        # 2. Flyagonal (Call BWB on T1 + Put Diagonal -T1/+T2)
+        for c_body, p_s_sd in ((0.9, 1.0), (1.2, 1.3)):
+            c_in = _pick_strike(o1, "C", spot + max(0.2, c_body - 0.5) * sd1)
+            c_mid = _pick_strike(o1, "C", spot + c_body * sd1)
+            c_out = _pick_strike(o1, "C", spot + (c_body + 0.85) * sd1)
+            p_s = _pick_strike(o1, "P", spot - p_s_sd * sd1)
+            p_l = _pick_strike(o2, "P", spot - (p_s_sd + 0.5) * sd1)
+            if c_in and c_mid and c_out and p_s and p_l and c_in.strike < c_mid.strike < c_out.strike and p_l.strike <= p_s.strike:
+                legs = merge_legs([(c_in, 1), (c_mid, -2), (c_out, 1), (p_s, -1), (p_l, 1)])
+                if len(legs) >= 5 and verify_cumulative_defined_risk(legs)[0]:
+                    proposals.append(
+                        (f"Flyagonal ±{c_body:g}σ ({int(round(d1))}/{int(round(d2))}d)", "flyagonal", legs)
+                    )
+
+    # 3. Flydagonal (6-8 legs across T1/T2/T3: T1 Put+Call Butterfly core + T2/T3 Diagonal tail wings)
+    for e1, e2, e3 in _resolve_t1_t2_t3_triads(by_exp, hold_days)[:1]:
+        o1, o2, o3 = _liquid_opts(by_exp[e1]), _liquid_opts(by_exp[e2]), _liquid_opts(by_exp[e3])
+        if not o1 or not o2 or not o3:
+            continue
+        d1, d2, d3 = o1[0].dte, o2[0].dte, o3[0].dte
+        info1 = curve.by_exp.get(e1)
+        iv1 = info1.atm_iv if (info1 is not None and info1.atm_iv > 0.02) else 0.18
+        sd1 = max(spot * iv1 * math.sqrt(max(d1, 1.0) / 365.0), spot * 0.01)
+
+        for body_sd in (1.1, 1.4):
+            c_in = _pick_strike(o1, "C", spot + 0.35 * sd1)
+            c_mid = _pick_strike(o1, "C", spot + body_sd * sd1)
+            c_out = _pick_strike(o2, "C", spot + (body_sd + 0.85) * sd1)
+            p_in = _pick_strike(o1, "P", spot - 0.35 * sd1)
+            p_mid = _pick_strike(o1, "P", spot - body_sd * sd1)
+            p_out = _pick_strike(o3, "P", spot - (body_sd + 0.85) * sd1)
+            if c_in and c_mid and c_out and p_in and p_mid and p_out:
+                if p_out.strike < p_mid.strike < p_in.strike < c_in.strike < c_mid.strike < c_out.strike:
+                    legs = merge_legs(
+                        [(c_in, 1), (c_mid, -2), (c_out, 1), (p_in, 1), (p_mid, -2), (p_out, 1)]
+                    )
+                    if len(legs) >= 6 and verify_cumulative_defined_risk(legs)[0]:
+                        proposals.append(
+                            (
+                                f"Flydagonal 3-Exp ±{body_sd:g}σ ({int(round(d1))}/{int(round(d2))}/{int(round(d3))}d)",
+                                "flydagonal",
+                                legs,
+                            )
+                        )
+
+    return proposals
+
+
+# =============================================================================
+# 5. TOP-LEVEL DISCOVERY ENTRY POINT (HEAD-TO-HEAD MILP + DESK FAMILIES)
 # =============================================================================
 
 def run_discovery_scan(
     by_exp: Dict[str, List[OptionContract]],
     spot: float,
     curve: ForwardCurve,
-    hold_days: float,
+    hold_days: Optional[float],
     beta: float,
     max_cap: float = 0.0,
-    rv_iv_ratio: float = 0.90,
+    rv_iv_ratio: float = 0.80,
     robust_policy: str = "iv_robust",
     rank_mode: str = "balanced",
-    max_leg_qty: int = 3,
+    max_leg_qty: int = MAX_LEG_QTY_DEFAULT,
     min_band_sigma: float = 1.0,
     max_results: int = 36,
     qualified_only: bool = False,
-    time_budget_sec: float = 18.0,
+    time_budget_sec: float = 16.0,
 ) -> Tuple[List[dict], dict]:
-    """Runs the free-form multi-expiration dual-surface MILP engine; returns `(ranked, stats)`."""
+    """
+    Runs the SPX VRP-MILP Wide-Tent engine head-to-head against the 3-Exp IC + Dual-Calendar,
+    3-Exp Dual-BWB, Flyagonal, Flydagonal, and Double Diagonal desk families; returns `(ranked, stats)`.
+    """
     diagnostics = new_search_diagnostics(expirations_loaded=len(by_exp))
-    results = search_milp_structures(
+
+    # 1. VRP-MILP Engine (allocating primary budget to HiGHS)
+    milp_results = search_milp_structures(
         by_exp,
         spot,
         curve,
@@ -820,8 +1227,47 @@ def run_discovery_scan(
         diagnostics=diagnostics,
         min_band_sigma=min_band_sigma,
         rank_mode=rank_mode,
-        time_budget_sec=time_budget_sec,
+        time_budget_sec=max(2.0, time_budget_sec - 1.5),
     )
+
+    evaluated: Dict[Tuple[Tuple[str, int], ...], dict] = {
+        canonical_legs_signature(r["legs"]): r for r in milp_results
+    }
+    diagnostics["families_tested"]["milp"] = len(milp_results)
+
+    # 2. Head-to-head Desk Families: 3-Exp IC + Dual-Calendar, 3-Exp Dual-BWB, Flyagonal, Flydagonal, Double Diagonal
+    desk_proposals = (
+        generate_3exp_ic_dual_calendar(by_exp, spot, curve, hold_days=hold_days)
+        + generate_3exp_dual_bwb(by_exp, spot, curve, hold_days=hold_days)
+        + generate_desk_competitors(by_exp, spot, curve, hold_days=hold_days)
+    )
+
+    for name, family, legs in desk_proposals:
+        sig = canonical_legs_signature(legs)
+        if sig in evaluated:
+            continue
+        diagnostics["candidates_generated"] += 1
+        diagnostics["families_tested"][family] = diagnostics["families_tested"].get(family, 0) + 1
+        res = evaluate_candidate(
+            name=name,
+            family=family,
+            legs=legs,
+            spot=spot,
+            curve=curve,
+            hold_days=hold_days,
+            spot_vol_beta=beta,
+            max_capital=max_cap,
+            rv_iv_ratio=rv_iv_ratio,
+            robust_policy=robust_policy,
+        )
+        diagnostics["candidates_evaluated"] += 1
+        if res is None:
+            _bump_reason(diagnostics, "rejected_by_reason", "capital_or_undefined_risk")
+            continue
+        enrich_and_classify_candidate(res, min_band_sigma=min_band_sigma)
+        evaluated[sig] = res
+
+    results = list(evaluated.values())
     for r in results:
         for reason in r.get("rejection_reasons") or []:
             _bump_reason(diagnostics, "rejected_by_reason", reason)

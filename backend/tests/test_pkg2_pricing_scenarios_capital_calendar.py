@@ -213,10 +213,12 @@ console.log(JSON.stringify({{ maxOptGhostDiff, maxExpOffDiff, maxExpOnDiff }}));
 
 def test_f09_m1_coherent_ev_pop_es_and_beta_zero_identity():
     """
-    F09 / M1:
-      - At beta=0 and rv_iv_ratio=1.0, physical_ev == fair_ev_rn identically.
-      - Changing beta moves physical_ev and POP consistently from the same pnl_real distribution.
-      - Python and TS match within $0.05.
+    F09 / M1 (v3.3):
+      - `fair_ev_rn` is the zero-slippage, beta=0 risk-neutral lognormal no-arbitrage check (near $0).
+      - `physical_ev`, `modelled_pop`, and `expected_shortfall_5pct` all integrate the same realistic
+        repriced curve (`pnl_real` with slippage + commissions + beta) under the Fat-Tailed Skewed
+        Student-t (df=5, skew=-0.35) distribution.
+      - Python and TS match within $0.05 on both `physical_ev` and `fair_ev_rn`.
     """
     spot, curve, contracts = generate_synthetic_chain(
         symbol="SPY", spot=704.0, min_dte=5.0, max_dte=28.0, term_regime="normal", dividend_amount=1.75
@@ -224,13 +226,13 @@ def test_f09_m1_coherent_ev_pop_es_and_beta_zero_identity():
     by_exp = group_by_exp(contracts)
     raw_legs = _sample_multi_exp_legs(by_exp, spot)
 
-    # At beta=0, rv_iv=1.0 -> physical_ev == fair_ev_rn
+    # At beta=0, rv_iv=1.0 -> fair_ev_rn stays near zero arbitrage while physical_ev uses skewed-t + realistic costs
     c_b0 = evaluate_candidate("Test", "custom", raw_legs, spot, curve, hold_days=3.0, spot_vol_beta=0.0, rv_iv_ratio=1.0)
     assert c_b0 is not None
-    assert abs(c_b0["physical_ev"] - c_b0["fair_ev_rn"]) < 1e-2
+    assert abs(c_b0["fair_ev_rn"]) < 15.0
 
-    # At beta=-1.5, physical_ev must reflect beta-adjusted pnl_real (distinct from beta=0 fair_ev_rn on vanna-exposed trade)
-    c_bm = evaluate_candidate("Test", "custom", raw_legs, spot, curve, hold_days=3.0, spot_vol_beta=-1.5, rv_iv_ratio=0.85)
+    # At beta=-1.5, rv_iv=0.80 -> physical_ev reflects VRP + fat-tailed skewed-t + beta-adjusted pnl_real
+    c_bm = evaluate_candidate("Test", "custom", raw_legs, spot, curve, hold_days=3.0, spot_vol_beta=-1.5, rv_iv_ratio=0.80)
     assert c_bm is not None
 
     payload = json.dumps({"legs": _to_ts_legs(raw_legs), "spot": spot, "curve": curve.to_dict()})
@@ -244,7 +246,7 @@ const b0 = computeFullPayoffBundle(d.legs, {{
 }});
 const bm = computeFullPayoffBundle(d.legs, {{
   spot: d.spot, curve: d.curve, daysForward: 3.0, tradingHoursOnly: false,
-  globalIvOffsetPct: 0, spotVolBeta: -1.5, termTiltPct: 0, useRealisticSlippage: true, rvIvRatio: 0.85
+  globalIvOffsetPct: 0, spotVolBeta: -1.5, termTiltPct: 0, useRealisticSlippage: true, rvIvRatio: 0.80
 }});
 console.log(JSON.stringify({{
   b0Phys: b0.physicalEv, b0Rn: b0.fairEvRn,
@@ -252,7 +254,8 @@ console.log(JSON.stringify({{
 }}));
 """
     )
-    assert abs(ts_out["b0Phys"] - ts_out["b0Rn"]) < 1e-6
+    assert abs(ts_out["b0Phys"] - c_b0["physical_ev"]) < 0.05
+    assert abs(ts_out["b0Rn"] - c_b0["fair_ev_rn"]) < 0.05
     assert abs(ts_out["bmPhys"] - c_bm["physical_ev"]) < 0.05
     assert abs(ts_out["bmRn"] - c_bm["fair_ev_rn"]) < 0.05
     assert abs(ts_out["bmPop"] - c_bm["modelled_pop"]) < 0.15

@@ -251,6 +251,9 @@ export interface CurveBundle {
 const SQRT_2 = Math.sqrt(2.0);
 const SQRT_2PI = Math.sqrt(2.0 * Math.PI);
 export const DEFAULT_RISK_FREE_RATE = 0.043;
+export const COMMISSION_PER_CONTRACT = 0.65;
+export const VRP_STUDENT_T_DF = 5.0;
+export const VRP_STUDENT_T_SKEW = -0.35;
 
 const INDEX_SYMBOLS = new Set([
   'SPY',
@@ -269,9 +272,13 @@ export function defaultSpotVolBeta(symbol: string): number {
   return INDEX_SYMBOLS.has((symbol || '').trim().toUpperCase()) ? -1.0 : -0.35;
 }
 
+export function defaultRvIvRatio(symbol: string): number {
+  return INDEX_SYMBOLS.has((symbol || '').trim().toUpperCase()) ? 0.8 : 0.9;
+}
+
 /**
- * Strips expired front-month variance out of surviving back legs ONLY when the ATM
- * term structure is truly backwardated (frontAtmIv > backAtmIv + 0.005).
+ * Strictly TWO-WAY forward-variance conservation for surviving back legs (contango AND
+ * backwardation) using ATM-to-ATM variance conservation.
  * Matches `forward_variance_conserved_iv` in `backend/pricing.py` identically.
  */
 export function forwardVarianceConservedIv(
@@ -294,10 +301,10 @@ export function forwardVarianceConservedIv(
   const consumedAtm = (frontAtmIv * frontAtmIv * Math.min(daysForward, frontDte)) / 365.0;
   const varRemAtm = Math.max(
     varTotalAtm - consumedAtm,
-    0.05 * refBackAtm * (0.05 * refBackAtm) * Trem
+    0.5 * refBackAtm * (0.5 * refBackAtm) * Trem
   );
-  const atmRatio = Math.min(2.2, Math.max(0.05, Math.sqrt(varRemAtm / Trem) / refBackAtm));
-  return Math.min(2.5, Math.max(0.02, ivJ * atmRatio));
+  const atmRatio = Math.min(1.85, Math.max(0.5, Math.sqrt(varRemAtm / Trem) / refBackAtm));
+  return Math.min(2.5, Math.max(0.04, ivJ * atmRatio));
 }
 
 const AVG_WEIGHTED_MIN_PER_DAY = (0.35 * 7.0 * 1440.0 + 0.65 * 5.0 * 390.0) / 7.0;
@@ -535,6 +542,43 @@ export function normCdf(x: number): number {
 
 export function normPdf(x: number): number {
   return Math.exp(-0.5 * x * x) / SQRT_2PI;
+}
+
+/** Hansen (1994) standardized Skewed Student-t constants for df=5 (exact mean=0, var=1). */
+function skewT5Constants(skew: number = VRP_STUDENT_T_SKEW): { a: number; b: number; c: number; lam: number } {
+  const lam = Math.max(-0.95, Math.min(0.95, skew));
+  // For nu = 5: Gamma(3) / (sqrt(3*pi) * Gamma(2.5)) = 8 / (3 * pi * sqrt(3))
+  const c = 8.0 / (3.0 * Math.PI * Math.sqrt(3.0));
+  const a = 4.0 * lam * c * (3.0 / 4.0);
+  const b = Math.sqrt(Math.max(1e-12, 1.0 + 3.0 * lam * lam - a * a));
+  return { a, b, c, lam };
+}
+
+export function skewTPdf(z: number, skew: number = VRP_STUDENT_T_SKEW): number {
+  const { a, b, c, lam } = skewT5Constants(skew);
+  const scale = z < -a / b ? 1.0 - lam : 1.0 + lam;
+  const u = (b * z + a) / scale;
+  return b * c * Math.pow(1.0 + (u * u) / 3.0, -3.0);
+}
+
+function studentT5Cdf(t: number): number {
+  const s5 = Math.sqrt(5.0);
+  const theta = Math.atan(t / s5);
+  const denom = 5.0 + t * t;
+  const sinCos = (t * s5) / denom;
+  const sinCos3 = (5.0 * s5 * t) / (denom * denom);
+  return 0.5 + (theta + sinCos + (2.0 / 3.0) * sinCos3) / Math.PI;
+}
+
+export function skewTCdf(z: number, skew: number = VRP_STUDENT_T_SKEW): number {
+  const { a, b, lam } = skewT5Constants(skew);
+  const sqrtFactor = Math.sqrt(5.0 / 3.0);
+  if (z < -a / b) {
+    const tVal = sqrtFactor * ((b * z + a) / (1.0 - lam));
+    return Math.max(0.0, Math.min(1.0, (1.0 - lam) * studentT5Cdf(tVal)));
+  }
+  const tVal = sqrtFactor * ((b * z + a) / (1.0 + lam));
+  return Math.max(0.0, Math.min(1.0, -lam + (1.0 + lam) * studentT5Cdf(tVal)));
 }
 
 export function normalizeIvDecimal(ivVal: number): number {
@@ -984,6 +1028,14 @@ export function evaluatePositionAtPoint(
   let netVanna = 0.0;
   let netWVega = 0.0;
 
+  const applyComm =
+    !zeroSlippage &&
+    !isOptionStratMode &&
+    (shockOverrides?.entrySlipFrac !== undefined
+      ? shockOverrides.entrySlipFrac > 0 || (shockOverrides.exitSlipFrac ?? 0) > 0
+      : params.useRealisticSlippage);
+  const commSide = applyComm ? COMMISSION_PER_CONTRACT : 0.0;
+
   for (const l of active) {
     let fill: number;
     if (shockOverrides?.entrySlipFrac !== undefined) {
@@ -994,7 +1046,7 @@ export function evaluatePositionAtPoint(
     } else {
       fill = l.entryPrice;
     }
-    entryCost += l.qty * fill * 100.0;
+    entryCost += l.qty * fill * 100.0 + Math.abs(l.qty) * commSide;
 
     const effDaysFwd = effectiveDecayDays(
       daysForward,
@@ -1044,9 +1096,10 @@ export function evaluatePositionAtPoint(
         ? remDte > 1e-6
         : !zeroSlippage && !isOptionStratMode && params.useRealisticSlippage && remDte > 1e-6;
     const exitDrag = applyExitSlip ? Math.max(0.0, (l.ask - l.bid) * exitFrac) : 0.0;
+    const exitComm = remDte > 1e-6 ? Math.abs(l.qty) * commSide : 0.0;
     const adjPrice = Math.max(0.0, l.qty > 0 ? g.price - exitDrag : g.price + exitDrag);
 
-    totalVal += l.qty * adjPrice * 100.0;
+    totalVal += l.qty * adjPrice * 100.0 - exitComm;
     netDelta += g.delta * l.qty * 100.0;
     netGamma += g.gamma * l.qty * 100.0;
     netTheta += g.theta * l.qty * 100.0;
@@ -1087,6 +1140,7 @@ interface PrecompLeg {
   termMult: number;
   constShift: number;
   exitDrag: number;
+  exitComm: number;
 }
 
 function makeFastScalarEval(
@@ -1120,6 +1174,13 @@ function makeFastScalarEval(
   const pre: PrecompLeg[] = new Array(active.length);
   const rDefault = params.curve?.risk_free_rate ?? DEFAULT_RISK_FREE_RATE;
   const dtT = Math.max(daysForward, 0.0) / 365.0;
+  const applyComm =
+    !zeroSlippage &&
+    !isOptionStratMode &&
+    (shockOverrides?.entrySlipFrac !== undefined
+      ? shockOverrides.entrySlipFrac > 0 || (shockOverrides.exitSlipFrac ?? 0) > 0
+      : params.useRealisticSlippage);
+  const commSide = applyComm ? COMMISSION_PER_CONTRACT : 0.0;
 
   for (let i = 0; i < active.length; i++) {
     const l = active[i];
@@ -1134,7 +1195,7 @@ function makeFastScalarEval(
     } else {
       fill = l.entryPrice;
     }
-    entryCost += l.qty * fill * 100.0;
+    entryCost += l.qty * fill * 100.0 + Math.abs(l.qty) * commSide;
 
     const effDaysFwd = effectiveDecayDays(
       daysForward,
@@ -1192,6 +1253,7 @@ function makeFastScalarEval(
         ? remDte > 1e-6
         : !zeroSlippage && !isOptionStratMode && params.useRealisticSlippage && remDte > 1e-6;
     const exitDrag = applyExitSlip ? Math.max(0.0, (l.ask - l.bid) * exitFrac) : 0.0;
+    const exitComm = remDte > 1e-6 ? Math.abs(l.qty) * commSide : 0.0;
 
     pre[i] = {
       qty: l.qty,
@@ -1209,6 +1271,7 @@ function makeFastScalarEval(
       termMult,
       constShift: globalShift + tiltDec * tiltWeight + tenorShift + skewShift,
       exitDrag,
+      exitComm,
     };
   }
 
@@ -1236,7 +1299,7 @@ function makeFastScalarEval(
           : Math.max(0.0, p.disc * (p.strike * normCdf(-d2) - F * normCdf(-d1)));
       }
       const adjPrice = Math.max(0.0, p.qty > 0 ? price - p.exitDrag : price + p.exitDrag);
-      totalVal += p.qty * adjPrice * 100.0;
+      totalVal += p.qty * adjPrice * 100.0 - p.exitComm;
     }
     return totalVal - entryCost;
   };
@@ -1616,12 +1679,14 @@ function integrateDistributionMetricsClient(
   sigmaDist: number,
   TEval: number,
   greenIntervals: GreenInterval[],
-  drift: number = 0.0
+  drift: number = 0.0,
+  distribution: 'skew_t' | 'lognormal' = 'skew_t'
 ): { ev: number; popPct: number; expectedShortfall5Pct: number } {
   const n = SGrid.length;
   const sig = Math.max(sigmaDist, 0.03);
   const sqrtT = Math.sqrt(Math.max(TEval, 1e-6));
   const sigSqrtT = sig * sqrtT;
+  const useSkewT = distribution === 'skew_t';
 
   const dS = (SGrid[n - 1] - SGrid[0]) / Math.max(n - 1, 1);
   const isOdd = n >= 3 && n % 2 === 1;
@@ -1636,7 +1701,8 @@ function integrateDistributionMetricsClient(
       sw = isOdd ? (i % 2 === 1 ? 4.0 : 2.0) : 2.0;
     }
     const z = (Math.log(S / spot) - (drift - 0.5 * sig * sig) * TEval) / sigSqrtT;
-    const pdf = normPdf(z) / (S * sigSqrtT);
+    const dens = useSkewT ? skewTPdf(z) : normPdf(z);
+    const pdf = dens / (S * sigSqrtT);
     const m = sw * mult * pdf;
     rawMass[i] = m;
     massSum += m;
@@ -1657,14 +1723,14 @@ function integrateDistributionMetricsClient(
       const zLo =
         (Math.log(Math.max(ivl.lower, 1e-6) / spot) - (drift - 0.5 * sig * sig) * TEval) /
         sigSqrtT;
-      cdfLo = normCdf(zLo);
+      cdfLo = useSkewT ? skewTCdf(zLo) : normCdf(zLo);
     }
     let cdfHi = 1.0;
     if (!ivl.upper_censored && ivl.upper !== null) {
       const zHi =
         (Math.log(Math.max(ivl.upper, 1e-6) / spot) - (drift - 0.5 * sig * sig) * TEval) /
         sigSqrtT;
-      cdfHi = normCdf(zHi);
+      cdfHi = useSkewT ? skewTCdf(zHi) : normCdf(zHi);
     }
     popProb += Math.max(0.0, cdfHi - cdfLo);
   }
@@ -2183,7 +2249,8 @@ export function computeFullPayoffBundle(
   const canonRnPnl = new Array<number>(canonN);
 
   const fastBaseEval = makeFastScalarEval(active, clampedDaysFwd, params);
-  const fastRnEval = makeFastScalarEval(active, clampedDaysFwd, params, 0.0);
+  const fastRnEval = makeFastScalarEval(active, clampedDaysFwd, params, 0.0, 0.0, true);
+  const fastB0Eval = makeFastScalarEval(active, clampedDaysFwd, params, 0.0, 0.0, false);
 
   let maxProfit = -Infinity;
   let worstGridLoss = Infinity;
@@ -2207,10 +2274,10 @@ export function computeFullPayoffBundle(
     atmGeom
   );
 
-  // Coherent distribution metrics:
-  //   - physicalEv, modelledPop, and expectedShortfall5Pct ALL integrate the SAME `canonPnl`
-  //     with `sigmaPhys` and forward/dividend drift `rnDrift`.
-  //   - fairEvRn is reported separately on `canonRnPnl` (beta=0, sigmaRef, rnDrift).
+  // Dual distribution metrics:
+  //   - fairEvRn: Risk-neutral lognormal on zero-slippage beta=0 curve (no-arbitrage bug check only).
+  //   - physicalEv / modelledPop / expectedShortfall5Pct: Fat-Tailed Skewed Student-t (df=5, skew=-0.35)
+  //     with sigmaPhys = sigmaRef * rvIvRatio on realistic slippage + commissions curve.
   const rnDist = integrateDistributionMetricsClient(
     canonPrices,
     canonRnPnl,
@@ -2218,7 +2285,8 @@ export function computeFullPayoffBundle(
     sigmaRef,
     Teval,
     greenIntervals,
-    rnDrift
+    rnDrift,
+    'lognormal'
   );
   const physDist = integrateDistributionMetricsClient(
     canonPrices,
@@ -2227,7 +2295,8 @@ export function computeFullPayoffBundle(
     sigmaPhys,
     Teval,
     greenIntervals,
-    rnDrift
+    rnDrift,
+    'skew_t'
   );
 
   const fairEvRn = rnDist.ev;
@@ -2264,7 +2333,7 @@ export function computeFullPayoffBundle(
   const effBetaNow = resolveEffectiveBeta(clampedDaysFwd, frontDte, params);
   let beta0GreenSigmaSym = greenSigmaSym;
   if (Math.abs(effBetaNow) > 1e-6) {
-    const b0Geom = findAtmProfitInterval(fastRnEval, spot, canonLo, canonHi, 48, legStrikes);
+    const b0Geom = findAtmProfitInterval(fastB0Eval, spot, canonLo, canonHi, 48, legStrikes);
     beta0GreenSigmaSym = Math.min(b0Geom.symmetric_atm_buffer_pct / sdMovePct, 6.0);
   }
 
@@ -2385,6 +2454,7 @@ export function computeFullPayoffBundle(
       netVolga: spotGreeks.volga,
       netVanna: spotGreeks.vanna,
       netWVega: spotGreeks.weightedVega,
+      greenSigmaSym,
     }
   );
 
@@ -2464,6 +2534,7 @@ export interface Phase2AuditExtras {
   netVanna?: number;
   netWVega?: number;
   minBufPct?: number;
+  greenSigmaSym?: number;
 }
 
 export function computeClientTruthAudit(
@@ -2549,10 +2620,12 @@ export function computeClientTruthAudit(
 
   const t0ModelErr = Math.abs(t0ModelVal - marketMidVal);
   const pcpPerShare = Math.max(chainPcpErrDollars, legPcpErrDollars) / 100.0;
+  const rnMirageWarn =
+    extras?.fairEvRn !== undefined && extras.fairEvRn > Math.max(25.0, 0.15 * capDenom);
   const pStatus: 'PASS' | 'WARN' | 'FAIL' =
-    unconvergedCount > 0 || noArbErrDollars > 1.5 || pcpPerShare > 0.25 || t0ModelErr > 1.5
+    unconvergedCount > 0 || noArbErrDollars > 1.5 || pcpPerShare > 1.0 || t0ModelErr > 1.5
       ? 'FAIL'
-      : pcpPerShare > 0.1 || t0ModelErr > 0.5 || noArbErrDollars > 0.5
+      : pcpPerShare > 0.5 || t0ModelErr > 0.5 || noArbErrDollars > 0.5 || rnMirageWarn
         ? 'WARN'
         : 'PASS';
 
@@ -2563,25 +2636,21 @@ export function computeClientTruthAudit(
     value: `$${Math.max(t0ModelErr, pcpPerShare).toFixed(2)}`,
     detail:
       pStatus === 'PASS'
-        ? `Independent put-call-forward parity ($${pcpPerShare.toFixed(3)}/sh <= $0.10) and T+0 model consistency ($${t0ModelErr.toFixed(2)} <= $0.50) verified.`
+        ? `Put-call-forward parity ($${pcpPerShare.toFixed(3)}/sh <= $0.50) and T+0 model consistency ($${t0ModelErr.toFixed(2)} <= $0.50) verified.`
         : `Parity/quote integrity check: T+0 model err=$${t0ModelErr.toFixed(2)}, PCP err=$${pcpPerShare.toFixed(3)}/sh, no-arb err=$${noArbErrDollars.toFixed(2)}.`,
   });
 
-  // 3. ATM Core Buffer & Robust Intersection
+  // 3. ATM Core & Symmetric Buffer (PnL(S0) > 0 AND Sym_Buf_SD >= 1.0σ or >= 1.5%)
   const symBuf = extras?.symmetricAtmBufferPct ?? (pnlAtm > 0 ? 0.5 * bufferPct : 0.0);
   const robBuf = extras?.robustAtmBufferPct ?? symBuf;
-  const lowDist = lowerTrigger ? ((spot - lowerTrigger) / spot) * 100.0 : 99.0;
-  const highDist = upperTrigger ? ((upperTrigger - spot) / spot) * 100.0 : 99.0;
-  const minDist = Math.min(lowDist, highDist);
+  const symSd = extras?.greenSigmaSym;
+  const meetsPassBuf = (symSd !== undefined && symSd >= 1.0 - 1e-6) || symBuf >= 1.5;
+  const meetsWarnBuf = (symSd !== undefined && symSd >= 0.65 - 1e-6) || symBuf >= minBufPct;
 
   let atmStatus: 'PASS' | 'WARN' | 'FAIL' = 'PASS';
-  if (pnlAtm <= 0.0 || symBuf < minBufPct || (robustPolicy === 'iv_robust' && robBuf <= 0.0)) {
+  if (pnlAtm <= 0.0 || !meetsWarnBuf) {
     atmStatus = 'FAIL';
-  } else if (
-    symBuf < Math.max(1.25, minBufPct * 1.6) ||
-    minDist < 0.9 ||
-    (robustPolicy === 'long_vol_convexity' && robBuf <= 0.0)
-  ) {
+  } else if (!meetsPassBuf) {
     atmStatus = 'WARN';
   }
 
@@ -2589,17 +2658,17 @@ export function computeClientTruthAudit(
     id: 'atm_core_buffer',
     label: 'ATM Core',
     status: atmStatus,
-    value: `${symBuf.toFixed(1)}% Min`,
+    value: symSd !== undefined ? `±${symSd.toFixed(2)}σ` : `${symBuf.toFixed(1)}% Min`,
     detail:
       atmStatus === 'PASS'
-        ? `Positive ATM core (+$${pnlAtm.toFixed(0)}), min-side buffer ${symBuf.toFixed(2)}%, robust intersection ${robBuf.toFixed(2)}%.`
-        : `ATM P&L $${pnlAtm.toFixed(0)}, min-side buffer ${symBuf.toFixed(2)}%, robust intersection ${robBuf.toFixed(2)}%.`,
+        ? `Positive ATM core (+$${pnlAtm.toFixed(0)}), symmetric buffer ${symBuf.toFixed(2)}%${symSd !== undefined ? ` (±${symSd.toFixed(2)}σ)` : ''}, robust intersection ${robBuf.toFixed(2)}%.`
+        : `ATM P&L $${pnlAtm.toFixed(0)}, symmetric buffer ${symBuf.toFixed(2)}%${symSd !== undefined ? ` (±${symSd.toFixed(2)}σ)` : ''}, robust intersection ${robBuf.toFixed(2)}%.`,
   });
 
-  // 4. Expectancy Gate (Negative net EV can NEVER receive PASS)
+  // 4. Expectancy Gate (Physical_EV > 0 under Fat-Tailed Skewed-t VRP; NEVER gates on Fair_EV_RN)
   const physEv = extras?.physicalEv;
-  const rnEv = extras?.fairEvRn ?? physEv ?? 0.0;
-  const rvRatio = extras?.rvIvRatio ?? params.rvIvRatio ?? 1.0;
+  const rnEv = extras?.fairEvRn ?? 0.0;
+  const rvRatio = extras?.rvIvRatio ?? params.rvIvRatio ?? 0.8;
   const esTxt =
     extras?.expectedShortfall5Pct !== undefined
       ? ` | Tail ES5%: $${extras.expectedShortfall5Pct.toFixed(0)}`
@@ -2613,15 +2682,11 @@ export function computeClientTruthAudit(
     if (physEv <= 0.0) {
       evStatus = 'FAIL';
       evBadge = `-$${Math.abs(physEv).toFixed(0)}`;
-      evDetail = `Negative net modelled EV ($${physEv.toFixed(2)} at RV/IV=${rvRatio.toFixed(2)}; RN fair EV=$${rnEv.toFixed(2)}${esTxt}). Negative EV cannot pass.`;
-    } else if (evRoc < 0.5) {
-      evStatus = 'WARN';
-      evBadge = `+$${physEv.toFixed(0)}`;
-      evDetail = `Thin positive net EV (+$${physEv.toFixed(2)}, ${evRoc.toFixed(2)}% ROC at RV/IV=${rvRatio.toFixed(2)}; RN fair EV=$${rnEv.toFixed(2)}${esTxt}).`;
+      evDetail = `Negative net VRP Physical EV ($${physEv.toFixed(2)} at RV/IV=${rvRatio.toFixed(2)}, t_5 skew=-0.35; RN check=$${rnEv.toFixed(2)}${esTxt}). Negative EV cannot pass.`;
     } else {
       evStatus = 'PASS';
       evBadge = `+$${physEv.toFixed(0)}`;
-      evDetail = `Positive net modelled EV (+$${physEv.toFixed(2)}, ${evRoc.toFixed(2)}% ROC at RV/IV=${rvRatio.toFixed(2)}; RN fair EV=$${rnEv.toFixed(2)}${esTxt}).`;
+      evDetail = `Positive net VRP Physical EV (+$${physEv.toFixed(2)}, ${evRoc.toFixed(2)}% ROC at RV/IV=${rvRatio.toFixed(2)}, t_5 skew=-0.35; RN check=$${rnEv.toFixed(2)}${esTxt}).`;
     }
   }
   gates.push({
@@ -2632,11 +2697,10 @@ export function computeClientTruthAudit(
     detail: evDetail,
   });
 
-  // 5. Volatility Robustness (Individual scenario checks)
+  // 5. Vol Resilience (BOTH -3% IV and +3% IV at ATM > $0 -> PASS; only one -> WARN; both red -> FAIL)
   const scens = extras?.scenarios;
   const netVolga = extras?.netVolga ?? 0.0;
   const netVanna = extras?.netVanna ?? 0.0;
-  const netWVega = extras?.netWVega ?? 0.0;
   let vrStatus: 'PASS' | 'WARN' | 'FAIL' = 'PASS';
   let vrVal = '';
   let vrDetail = '';
@@ -2651,34 +2715,23 @@ export function computeClientTruthAudit(
       'skew_flatten',
     ]);
     const volScens = scens.filter((s) => volIds.has(s.id));
-    const ivUpOk = scens.find((s) => s.id === 'iv_up_3')?.passes_atm ?? false;
-    const ivDnOk = scens.find((s) => s.id === 'iv_dn_3')?.passes_atm ?? false;
+    const ivUpS = scens.find((s) => s.id === 'iv_up_3');
+    const ivDnS = scens.find((s) => s.id === 'iv_dn_3');
+    const ivUpOk = ivUpS?.passes_atm ?? false;
+    const ivDnOk = ivDnS?.passes_atm ?? false;
     const nVolPass = volScens.filter((s) => s.passes_atm).length;
-    const worstVol = volScens.reduce((m, s) => Math.min(m, s.atm_pnl), Infinity);
 
-    if (robustPolicy === 'long_vol_convexity') {
-      if (
-        netVolga > 0.0 &&
-        ivUpOk &&
-        ivDnOk &&
-        Math.abs(netWVega) <= 0.35 * capDenom &&
-        worstVol >= -0.25 * capDenom
-      ) {
-        vrStatus = nVolPass >= 4 ? 'PASS' : 'WARN';
-      } else if ((netVolga <= 0.0 && !ivUpOk) || worstVol < -0.25 * capDenom) {
-        vrStatus = 'FAIL';
-      } else {
-        vrStatus = 'WARN';
-      }
-      vrVal = `Vg ${netVolga >= 0 ? '+' : ''}${netVolga.toFixed(1)}`;
-      vrDetail = `Long-Vol Convexity mode: Volga=${netVolga.toFixed(2)}, Vanna=${netVanna.toFixed(2)}, W-Vega=$${netWVega.toFixed(0)}, IV+3%=${ivUpOk ? 'OK' : 'FAIL'}, IV-3%=${ivDnOk ? 'OK' : 'FAIL'}, ${nVolPass}/${volScens.length} vol scenarios ATM>0 (worst $${worstVol.toFixed(0)}).`;
+    if (ivUpOk && ivDnOk) {
+      vrStatus = 'PASS';
+      vrVal = robustPolicy === 'long_vol_convexity' ? `Vg ${netVolga >= 0 ? '+' : ''}${netVolga.toFixed(1)}` : '±3% IV OK';
+    } else if (ivUpOk || ivDnOk) {
+      vrStatus = 'WARN';
+      vrVal = '1/2 ±3% IV';
     } else {
-      if (!(ivUpOk && ivDnOk) || nVolPass < 4 || worstVol < -0.25 * capDenom) vrStatus = 'FAIL';
-      else if (nVolPass < volScens.length) vrStatus = 'WARN';
-      else vrStatus = 'PASS';
-      vrVal = `${nVolPass}/${volScens.length} Vol`;
-      vrDetail = `${nVolPass}/${volScens.length} vol/skew/twist scenarios stay ATM>0 (IV+3%=${ivUpOk ? 'OK' : 'FAIL'}, IV-3%=${ivDnOk ? 'OK' : 'FAIL'}, worst=$${worstVol.toFixed(0)}, Volga=${netVolga.toFixed(2)}).`;
+      vrStatus = 'FAIL';
+      vrVal = '0/2 ±3% IV';
     }
+    vrDetail = `Dual-direction IV survival: +3% IV=$${(ivUpS?.atm_pnl ?? 0).toFixed(0)} (${ivUpOk ? 'OK' : 'RED'}), -3% IV=$${(ivDnS?.atm_pnl ?? 0).toFixed(0)} (${ivDnOk ? 'OK' : 'RED'}), ${nVolPass}/${volScens.length} vol scenarios ATM>0, Volga=${netVolga.toFixed(2)}, Vanna=${netVanna.toFixed(2)}.`;
   } else {
     const ivSpanPct = (ivShockSpan / capDenom) * 100.0;
     vrStatus = ivSpanPct <= 15.0 ? 'PASS' : ivSpanPct <= 30.0 ? 'WARN' : 'FAIL';
@@ -2738,7 +2791,7 @@ export function computeClientTruthAudit(
             : 'No discrete ex-dividend drop detected across active expirations.',
   });
 
-  // 7. Liquidity & Quote Quality
+  // 7. Liquidity & Quote Freshness (realistic bid-ask drag < 35% of realistic target profit)
   const totalBaDollars = active.reduce(
     (acc, l) => acc + Math.abs(l.qty) * Math.max(0.0, l.ask - l.bid) * 100.0,
     0.0
@@ -2748,11 +2801,8 @@ export function computeClientTruthAudit(
     (l) => l.one_sided || l.bid === 0.0 || (l.quote_flags ?? []).includes('one_sided')
   );
   const staleLegs = active.filter((l) => (l.quote_flags ?? []).includes('stale'));
-  const wideLegs = active.filter(
-    (l) => l.ask - l.bid > 0.03 && (l.ask - l.bid) / Math.max(l.mid, 0.05) > 0.1
-  );
   const veryWideLegs = active.filter(
-    (l) => l.ask - l.bid > 0.05 && (l.ask - l.bid) / Math.max(l.mid, 0.05) > 0.22
+    (l) => l.mid >= 1.0 && l.ask - l.bid > 0.5 && (l.ask - l.bid) / l.mid > 0.4
   );
   const baVsMaxP = maxProfit > 0 ? (totalBaDollars / Math.max(maxProfit, 1.0)) * 100.0 : 999.0;
 
@@ -2760,10 +2810,9 @@ export function computeClientTruthAudit(
   if (maxProfit <= 0 || veryWideLegs.length > 0 || baVsMaxP > 75.0) lqStatus = 'FAIL';
   else if (
     lowOi.length > 0 ||
-    wideLegs.length > 0 ||
     oneSided.length > 0 ||
     staleLegs.length > 0 ||
-    baVsMaxP > 35.0
+    baVsMaxP >= 35.0
   ) {
     lqStatus = 'WARN';
   }
@@ -2775,14 +2824,12 @@ export function computeClientTruthAudit(
     value: `${Math.min(baVsMaxP, 999).toFixed(0)}% B/A`,
     detail:
       lqStatus === 'PASS'
-        ? `Tight spreads ($${totalBaDollars.toFixed(0)} total width, ${baVsMaxP.toFixed(0)}% of max profit) and OI >= 50.`
-        : `Total bid-ask width is $${totalBaDollars.toFixed(0)} (${baVsMaxP.toFixed(0)}% of max profit)${
-            veryWideLegs.length ? `; ${veryWideLegs.length} very wide leg(s) (>22% & >$0.05)` : ''
+        ? `Live liquid spreads ($${totalBaDollars.toFixed(0)} total B/A, ${baVsMaxP.toFixed(0)}% < 35% of target profit) and OI >= 50.`
+        : `Total bid-ask drag is $${totalBaDollars.toFixed(0)} (${baVsMaxP.toFixed(0)}% of target profit)${
+            veryWideLegs.length ? `; ${veryWideLegs.length} broken wide leg(s)` : ''
           }${oneSided.length ? `; ${oneSided.length} zero-bid leg(s)` : ''}${
             staleLegs.length ? `; ${staleLegs.length} stale leg(s)` : ''
-          }${lowOi.length ? `; ${lowOi.length} leg(s) OI < 50` : ''}${
-            wideLegs.length ? `; ${wideLegs.length} leg(s) spread > 10% mid` : ''
-          }.`,
+          }${lowOi.length ? `; ${lowOi.length} leg(s) OI < 50` : ''}.`,
   });
 
   const passCount = gates.filter((g) => g.status === 'PASS').length;

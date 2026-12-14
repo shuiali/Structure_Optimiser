@@ -37,6 +37,7 @@ export const App: React.FC = () => {
     scanError,
     fallbackWarning,
     candidates,
+    selectedCandidateId,
     setField,
     runScan,
     cloneActiveToCustom,
@@ -102,6 +103,11 @@ export const App: React.FC = () => {
       symbol,
       timeAnchor,
     ]
+  );
+
+  const selectedCandidate = useMemo(
+    () => candidates.find((c) => c.id === selectedCandidateId) ?? null,
+    [candidates, selectedCandidateId]
   );
 
   // Zero-lag client-side vectorized Black-76 evaluation (< 2ms per frame at 60 FPS)
@@ -343,6 +349,21 @@ export const App: React.FC = () => {
                       +${Math.max(0, bundle.maxProfit).toFixed(0)}
                     </span>
                   </div>
+
+                  {selectedCandidate?.exit_plan && (
+                    <div
+                      className="px-2 py-0.5 rounded-md bg-emerald-500/10 border border-emerald-500/30 flex items-center gap-1.5"
+                      title={`Exit Plan: Take 25% profit at +$${selectedCandidate.exit_plan.profit_target_25_usd.toFixed(0)} (${selectedCandidate.exit_plan.est_days_to_25pct !== null ? `~${selectedCandidate.exit_plan.est_days_to_25pct.toFixed(1)}d` : 'monitor'}) | Peak tent at ${selectedCandidate.exit_plan.optimal_hold_days.toFixed(1)}d of ${selectedCandidate.exit_plan.front_dte.toFixed(0)}d front | Exit near breakeven guard ${selectedCandidate.exit_plan.breakeven_exit_lower !== null ? `$${selectedCandidate.exit_plan.breakeven_exit_lower.toFixed(1)}` : 'OPEN'} / ${selectedCandidate.exit_plan.breakeven_exit_upper !== null ? `$${selectedCandidate.exit_plan.breakeven_exit_upper.toFixed(1)}` : 'OPEN'}`}
+                    >
+                      <span className="text-[10px] text-emerald-300/80 font-sans">25% TP</span>
+                      <span className="text-emerald-300 font-semibold">
+                        +${selectedCandidate.exit_plan.profit_target_25_usd.toFixed(0)}
+                      </span>
+                      <span className="text-[10px] text-cyan-300">
+                        · Peak {selectedCandidate.exit_plan.optimal_hold_days.toFixed(1)}d
+                      </span>
+                    </div>
+                  )}
 
                   <div className="hidden xl:flex px-2 py-0.5 rounded-md bg-[#070b12] border border-[#1e293b]/90 items-center gap-1.5">
                     <span className="text-[10px] text-[#94a3b8] font-sans">BE</span>

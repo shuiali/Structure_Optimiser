@@ -6,7 +6,7 @@ import {
   Radar,
   RefreshCw,
 } from 'lucide-react';
-import { defaultSpotVolBeta } from '../math/black76';
+import { defaultRvIvRatio, defaultSpotVolBeta } from '../math/black76';
 import { useAppStore } from '../store/useAppStore';
 
 export const TopCommandBar: React.FC = () => {
@@ -57,7 +57,7 @@ export const TopCommandBar: React.FC = () => {
               Option Architect
             </span>
             <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-[#070b12] text-emerald-400 border border-[#1e293b]">
-              v2.0
+              v3.3
             </span>
           </div>
 
@@ -73,6 +73,8 @@ export const TopCommandBar: React.FC = () => {
                 setField('symbol', nextSym);
                 setField('betaUserOverridden', false);
                 setField('spotVolBeta', defaultSpotVolBeta(nextSym));
+                setField('rvIvUserOverridden', false);
+                setField('rvIvRatio', defaultRvIvRatio(nextSym));
               }}
               onKeyDown={handleKeyDown}
               className="w-14 bg-transparent text-[12px] font-mono font-bold uppercase text-[#f8fafc] focus:outline-none"
@@ -272,18 +274,43 @@ export const TopCommandBar: React.FC = () => {
             />
           </div>
 
-          <div className="flex items-center bg-[#090d14] border border-[#1e293b] rounded px-1.5 h-7 text-[11px]">
-            <span className="text-[#94a3b8] mr-1">Hold</span>
-            <input
-              aria-label="Target hold days"
-              type="number"
-              min={0.25}
-              step={0.5}
-              value={holdDays}
-              onChange={(e) => setField('holdDays', Math.max(0.25, Number(e.target.value)))}
-              className="w-9 bg-transparent font-mono text-[#f8fafc] focus:outline-none"
-            />
-            <span className="text-[#94a3b8]">d</span>
+          <div
+            className="flex items-center bg-[#090d14] border border-[#1e293b] rounded px-1.5 h-7 text-[11px] gap-1"
+            title="Auto Peak-Tent automatically finds the best structure across front DTE 3–14d and picks each structure's most favorable tent horizon (targeting 25% profit take, peak tent shape, or breakeven proximity exit). Switch to manual days only if you want a fixed horizon."
+          >
+            <button
+              type="button"
+              onClick={() => setField('holdDays', holdDays === 0 ? 5 : 0)}
+              className={`px-1.5 py-0.5 rounded text-[10px] font-medium cursor-pointer transition ${
+                holdDays === 0
+                  ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                  : 'text-[#94a3b8] hover:text-[#f8fafc]'
+              }`}
+            >
+              {holdDays === 0 ? 'Auto Tent' : 'Hold'}
+            </button>
+            {holdDays > 0 && (
+              <>
+                <input
+                  aria-label="Target hold days"
+                  type="number"
+                  min={0.25}
+                  step={0.5}
+                  value={holdDays}
+                  onChange={(e) => setField('holdDays', Math.max(0.25, Number(e.target.value)))}
+                  className="w-8 bg-transparent font-mono text-[#f8fafc] focus:outline-none"
+                />
+                <span className="text-[#94a3b8]">d</span>
+                <button
+                  type="button"
+                  onClick={() => setField('holdDays', 0)}
+                  title="Switch back to Auto Peak-Tent horizon"
+                  className="text-[9px] text-cyan-300 hover:underline cursor-pointer pl-0.5"
+                >
+                  Auto
+                </button>
+              </>
+            )}
           </div>
 
           <div
