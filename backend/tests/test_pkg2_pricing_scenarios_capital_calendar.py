@@ -21,7 +21,21 @@ import subprocess
 
 import pytest
 
-from backend.optimizers import group_by_exp, search_custom_3leg
+from backend.optimizers import group_by_exp
+
+
+def _sample_multi_exp_legs(by_exp, spot):
+    exps = sorted(by_exp.keys(), key=lambda e: by_exp[e][0].dte)
+    f_exp, b_exp = exps[0], exps[-1]
+    pick = lambda exp_k, right, tgt: min(
+        [c for c in by_exp[exp_k] if c.right == right], key=lambda c: abs(c.strike - tgt)
+    )
+    return [
+        (pick(f_exp, "C", spot * 1.015), -1),
+        (pick(f_exp, "P", spot * 0.985), -1),
+        (pick(b_exp, "C", spot * 1.025), 1),
+        (pick(b_exp, "P", spot * 0.975), 1),
+    ]
 from backend.pricing import (
     ET,
     RISK_FREE_RATE,
@@ -157,9 +171,8 @@ def test_f07_f08_v2_optionstrat_ghost_and_expiry_curve_coherence():
         symbol="SPY", spot=704.0, min_dte=3.0, max_dte=28.0, term_regime="backwardation", dividend_amount=0.0
     )
     by_exp = group_by_exp(contracts)
-    cands = search_custom_3leg(by_exp, spot, curve, 3.0, -1.0, 0.0)
-    assert len(cands) > 0
-    ts_legs = _to_ts_legs(cands[0]["_raw_legs"])
+    raw_legs = _sample_multi_exp_legs(by_exp, spot)
+    ts_legs = _to_ts_legs(raw_legs)
     front_dte = min(l["dte"] for l in ts_legs)
 
     payload = json.dumps({"legs": ts_legs, "spot": spot, "curve": curve.to_dict(), "frontDte": front_dte})
@@ -209,9 +222,7 @@ def test_f09_m1_coherent_ev_pop_es_and_beta_zero_identity():
         symbol="SPY", spot=704.0, min_dte=5.0, max_dte=28.0, term_regime="normal", dividend_amount=1.75
     )
     by_exp = group_by_exp(contracts)
-    cands = search_custom_3leg(by_exp, spot, curve, 3.0, -1.0, 0.0)
-    assert len(cands) > 0
-    raw_legs = cands[0]["_raw_legs"]
+    raw_legs = _sample_multi_exp_legs(by_exp, spot)
 
     # At beta=0, rv_iv=1.0 -> physical_ev == fair_ev_rn
     c_b0 = evaluate_candidate("Test", "custom", raw_legs, spot, curve, hold_days=3.0, spot_vol_beta=0.0, rv_iv_ratio=1.0)
@@ -254,8 +265,7 @@ def test_f10_m2_scenario_matrix_no_double_counting_and_preserves_beta_zero():
         symbol="SPY", spot=704.0, min_dte=5.0, max_dte=28.0, term_regime="normal", dividend_amount=0.0
     )
     by_exp = group_by_exp(contracts)
-    cands = search_custom_3leg(by_exp, spot, curve, 3.0, -1.0, 0.0)
-    raw_legs = cands[0]["_raw_legs"]
+    raw_legs = _sample_multi_exp_legs(by_exp, spot)
     sd1 = spot * 0.18 * (3.0 / 365.0) ** 0.5
 
     # Explicit beta = 0.0 must keep spot_dn_vol_up ATM P&L identical to baseline (shock_vol == 0.0!)

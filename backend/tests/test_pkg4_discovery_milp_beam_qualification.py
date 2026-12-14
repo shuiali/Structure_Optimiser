@@ -1,306 +1,283 @@
 """
-Package 4 regression tests:
-  - F25 / D2: MILP alignment with Stage-2 beta/base_iv/rv_iv_ratio, 2-leg & max_leg_qty support,
-              long_vol_convexity negative-theta allowance, and strict max_accepted_mip_gap gating
-  - F26:      search_custom_3leg mode-aware theta prefilter for long_vol_convexity
-  - F27:      search_zero_vega_convexity explicit Stage-2 Volga & W-Vega threshold enforcement
-  - F28 / D3: Beam search round-robin seed coverage + cross-process deterministic SHA-256 IDs
-  - F29 / D1: Strict QUALIFIED vs WARN vs REJECTED contract & qualified_only scan option
+Package 4 — Dual-Surface Band-First MILP Discovery, Anti-Mirage & Qualification Regression Suite.
+
+Covers:
+  - Dual-surface MILP discovers genuinely QUALIFIED >= +-1 sigma structures across Contango,
+    Backwardation, and Flat IV regimes (both realistic beta and flat-IV beta=0 green bands).
+  - Rolling time-horizon continuity: top MILP structures stay green at both t/2 and t.
+  - Strict anti-mirage & qualification: negative EV, red ATM, failed audit, or beta-mirages
+    can NEVER receive QUALIFIED.
+  - Deterministic SHA-256 candidate IDs across independent processes.
+  - Time-slider continuity in TS `computeFullPayoffBundle` with default `applyBetaAtExpiry: true`
+    (zero discontinuous jump at `frontDte`).
 """
 
 from __future__ import annotations
 
-import os
+import json
+from pathlib import Path
 import subprocess
-import sys
-from types import SimpleNamespace
 
-import numpy as np
+import pytest
 
-from backend import optimizers
 from backend.optimizers import (
+    canonical_legs_signature,
     enrich_and_classify_candidate,
     group_by_exp,
+    mark_pareto_front,
     new_search_diagnostics,
+    rank_candidates,
     run_discovery_scan,
-    run_local_perturbation_beam_search,
-    search_custom_3leg,
     search_milp_structures,
-    search_zero_vega_convexity,
 )
-from backend.tastytrade_feed import generate_synthetic_chain
+from backend.pricing import evaluate_candidate, verify_cumulative_defined_risk
+from backend.synthetic_feed import generate_synthetic_chain
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+BLACK76_TS = REPO_ROOT / "frontend" / "src" / "math" / "black76.ts"
 
 
-def _spy_chain():
-    spot, curve, contracts = generate_synthetic_chain("SPY", min_dte=0, max_dte=45, term_regime="normal")
-    return spot, curve, contracts, group_by_exp(contracts)
-
-
-def test_f25_d2_milp_gap_gate_rejects_high_gap_incumbents(monkeypatch):
-    """High-gap TIME_LIMIT incumbents must NOT be promoted; diagnostics must record rejected_gap."""
-    spot, curve, _, by_exp = _spy_chain()
-
-    def fake_milp(*args, **kwargs):
-        c_vec = kwargs["c"]
-        n_vars = len(c_vec)
-        # Return a dummy feasible vector with huge mip_gap = 0.85 and status=1 (TIME_LIMIT)
-        x = np.zeros(n_vars)
-        x[0] = 1.0
-        x[1] = 1.0
-        return SimpleNamespace(status=1, x=x, mip_gap=0.85, fun=-10.0)
-
-    monkeypatch.setattr(optimizers, "milp", fake_milp)
-    diag = new_search_diagnostics(len(by_exp))
-    cands = search_milp_structures(
-        by_exp,
-        spot,
-        curve,
-        hold_days=5.0,
-        beta=-1.0,
-        max_cap=0.0,
-        rv_iv_ratio=0.75,
-        diagnostics=diag,
-        max_accepted_mip_gap=0.05,
+@pytest.mark.parametrize("regime", ["normal", "backwardation", "flat"])
+def test_dual_surface_milp_discovers_qualified_one_sigma_structures(regime: str):
+    """Band-first MILP finds QUALIFIED, defined-risk, dual-surface >= +-1 sigma structures."""
+    spot, curve, contracts = generate_synthetic_chain(
+        symbol="SPY", spot=704.0, min_dte=0.0, max_dte=45.0, term_regime=regime, dividend_amount=None
     )
-    assert cands == []
-    ms = diag["milp_summary"]
-    assert ms["runs"] > 0
-    assert ms["accepted"] == 0
-    assert ms["rejected_gap"] == ms["runs"]
-    assert ms["is_surrogate_relaxation"] is True
-    assert diag["pruned_counts"]["milp_gap_exceeded"] == ms["runs"]
-    assert all(entry["accepted"] is False and entry["is_surrogate_relaxation"] is True for entry in diag["milp_status"])
-
-
-def test_f25_d2_milp_real_solve_converges_and_respects_qty_and_long_vol():
-    """Real HiGHS MILP solve converges on synthetic SPY, produces QUALIFIED trades at rv=0.75, and honors max_leg_qty & long_vol."""
-    spot, curve, _, by_exp = _spy_chain()
-    diag = new_search_diagnostics(len(by_exp))
-    cands = search_milp_structures(
-        by_exp,
-        spot,
-        curve,
-        hold_days=5.0,
-        beta=-1.0,
-        max_cap=0.0,
-        rv_iv_ratio=0.75,
-        diagnostics=diag,
-        max_accepted_mip_gap=0.05,
-        time_limit_sec=1.5,
-    )
-    ms = diag["milp_summary"]
-    assert ms["optimal"] >= 2, f"Expected >=2 OPTIMAL MILP windows, got {ms}"
-    assert ms["accepted"] >= 2
-    assert any(c["eligibility"] == "QUALIFIED" for c in cands), f"Expected QUALIFIED MILP candidate at rv=0.75, got {[c['eligibility'] for c in cands]}"
-
-    # Inspect LP constraints passed to scipy.optimize.milp for max_leg_qty=6, min_legs=2, and long_vol theta floor
-    captured = []
-    orig_milp = optimizers.milp
-
-    def spy_milp(*args, **kwargs):
-        captured.append((kwargs["bounds"], kwargs["constraints"]))
-        # Return infeasible immediately so this check runs in milliseconds
-        return SimpleNamespace(status=2, x=None, mip_gap=None, fun=None)
-
-    try:
-        optimizers.milp = spy_milp
-        search_milp_structures(
-            by_exp,
-            spot,
-            curve,
-            hold_days=5.0,
-            beta=-1.0,
-            max_cap=0.0,
-            rv_iv_ratio=0.85,
-            robust_policy="long_vol_convexity",
-            rank_mode="long_vol_convexity",
-            max_leg_qty=6,
-        )
-    finally:
-        optimizers.milp = orig_milp
-
-    assert len(captured) > 0
-    b0, lc0 = captured[0]
-    # q_p upper bound must reflect max_leg_qty=6 (not clamped to 3)
-    assert float(b0.ub[0]) == 6.0
-    # Active legs row lower bound must allow 2-leg structures
-    assert 2.0 in [float(x) for x in lc0.lb]
-    # Long-vol mode must relax theta lower bound below 0 (negative theta allowed)
-    assert any(float(x) <= -0.25 for x in lc0.lb if np.isfinite(x))
-
-
-def test_f26_custom_3leg_mode_aware_theta_prefilter():
-    """search_custom_3leg relaxes theta prefilter in long_vol_convexity mode relative to iv_robust."""
-    spot, curve, _, by_exp = _spy_chain()
-    diag_norm = new_search_diagnostics(len(by_exp))
-    diag_lv = new_search_diagnostics(len(by_exp))
-
-    search_custom_3leg(
-        by_exp, spot, curve, hold_days=5.0, beta=-1.0, max_cap=0.0,
-        rv_iv_ratio=0.75, robust_policy="iv_robust", rank_mode="balanced", diagnostics=diag_norm,
-    )
-    search_custom_3leg(
-        by_exp, spot, curve, hold_days=5.0, beta=-1.0, max_cap=0.0,
-        rv_iv_ratio=0.75, robust_policy="long_vol_convexity", rank_mode="long_vol_convexity", diagnostics=diag_lv,
-    )
-
-    # Relaxed theta floor (-65 vs -10) should prune strictly fewer or equal candidates on theta
-    assert diag_lv["pruned_counts"]["theta_pre_filter"] <= diag_norm["pruned_counts"]["theta_pre_filter"]
-
-
-def test_f27_zero_vega_convexity_enforces_stage2_volga_and_wvega_thresholds():
-    """Every structure emitted by search_zero_vega_convexity must pass explicit Stage-2 Volga and W-Vega limits."""
-    spot, curve, _, by_exp = _spy_chain()
-    diag = new_search_diagnostics(len(by_exp))
-    max_wvega_pct_cap = 1.5
-    min_volga = 0.05
-
-    cands = search_zero_vega_convexity(
-        by_exp,
-        spot,
-        curve,
-        hold_days=5.0,
-        beta=-1.0,
-        max_cap=0.0,
-        rv_iv_ratio=0.75,
-        diagnostics=diag,
-        min_volga=min_volga,
-        max_wvega_pct_cap=max_wvega_pct_cap,
-    )
-    assert len(cands) > 0
-    for c in cands:
-        cap = max(float(c["capital"]), 50.0)
-        wvega_lim = max(15.0, (max_wvega_pct_cap / 100.0) * cap)
-        assert float(c["net_volga"]) > min_volga, f"ZV candidate {c['name']} failed Volga > {min_volga}: {c['net_volga']}"
-        assert abs(float(c["net_wvega"])) <= wvega_lim + 1e-6, f"ZV candidate {c['name']} failed |W-Vega| <= {wvega_lim}: {c['net_wvega']}"
-
-    # With an impossibly high min_volga, all candidates must be filtered and counted in zv_vomma_threshold
-    diag_strict = new_search_diagnostics(len(by_exp))
-    strict_cands = search_zero_vega_convexity(
-        by_exp,
-        spot,
-        curve,
-        hold_days=5.0,
-        beta=-1.0,
-        max_cap=0.0,
-        rv_iv_ratio=0.75,
-        diagnostics=diag_strict,
-        min_volga=1e6,
-    )
-    assert strict_cands == []
-    assert diag_strict["rejected_by_reason"]["zv_vomma_threshold"] > 0
-
-
-def test_f28_d3_beam_search_round_robin_and_cross_process_deterministic_ids():
-    """Beam search must visit all seeds round-robin (no starvation) and candidate IDs must be PYTHONHASHSEED-invariant."""
-    spot, curve, _, by_exp = _spy_chain()
-    # Gather >= 6 seeds without beam search
-    seeds, _ = run_discovery_scan(
+    by_exp = group_by_exp(contracts)
+    ranked, diag = run_discovery_scan(
         by_exp=by_exp,
         spot=spot,
         curve=curve,
-        hold_days=5.0,
+        hold_days=3.0,
         beta=-1.0,
         max_cap=0.0,
-        mode="zero_vega_convexity",
-        rv_iv_ratio=0.75,
-        enable_beam_search=False,
+        rv_iv_ratio=0.90,
+        min_band_sigma=1.0,
+        time_budget_sec=8.0,
     )
-    assert len(seeds) >= 5
-    top6 = seeds[:6]
-    diag = new_search_diagnostics(len(by_exp))
-    run_local_perturbation_beam_search(
-        seeds=top6,
-        by_exp=by_exp,
-        spot=spot,
-        curve=curve,
-        hold_days=5.0,
-        beta=-1.0,
-        max_cap=0.0,
-        rv_iv_ratio=0.75,
-        diagnostics=diag,
-        max_neighbors=12,
-    )
-    ps = diag["perturbation_stats"]
-    assert ps["seeds_visited"] >= min(5, len(top6)), f"Later seeds were starved: {ps}"
-    counts = list(ps["per_seed_evaluated"].values())
-    assert max(counts) - min(counts) <= 2, f"Unfair seed budget allocation: {ps['per_seed_evaluated']}"
 
-    # Cross-subprocess deterministic SHA-256 ID check across different PYTHONHASHSEED values
-    snippet = (
-        "from backend.tastytrade_feed import generate_synthetic_chain; "
-        "from backend.optimizers import group_by_exp, search_zero_vega_convexity; "
-        "s, cv, cs = generate_synthetic_chain('SPY', min_dte=0, max_dte=45, term_regime='normal'); "
-        "out = search_zero_vega_convexity(group_by_exp(cs), s, cv, hold_days=5.0, beta=-1.0, max_cap=0.0, rv_iv_ratio=0.75); "
-        "print(','.join(c['id'] for c in out[:5]))"
+    assert len(ranked) >= 3, f"Expected MILP candidates in {regime}, got {len(ranked)}"
+    qualified = [c for c in ranked if c["eligibility"] == "QUALIFIED"]
+    assert len(qualified) >= 1, f"Expected >= 1 QUALIFIED >= +-1 sigma candidate in {regime}; diag={diag['eligibility_counts']}"
+
+    sigs = set()
+    for c in ranked:
+        sig = canonical_legs_signature(c["legs"])
+        assert sig not in sigs, "Duplicate candidate signature returned"
+        sigs.add(sig)
+        is_def, reason = verify_cumulative_defined_risk(c["_raw_legs"])
+        assert is_def, f"MILP emitted undefined risk: {reason}"
+        if c["eligibility"] == "QUALIFIED":
+            assert c["pnl_atm"] > 0.0
+            assert c["physical_ev"] > 0.0
+            assert c["green_sigma_sym"] >= 1.0 - 1e-6
+            assert c["beta0_green_sigma_sym"] >= 0.75 - 1e-6, "Spot-vol beta mirage leaked into QUALIFIED"
+            assert c["audit"]["overall"] == "PASS"
+            assert abs(c["net_delta"]) <= 10.0 + 1e-6
+            assert c["modelled_pop"] >= 55.0
+
+    assert diag["milp_summary"]["runs"] >= 4
+    assert len(diag["windows"]) >= 3
+
+
+def test_strict_qualification_rejects_negative_ev_beta_mirage_and_failed_audit():
+    """QUALIFIED requires positive EV, audit PASS, >= target sigma on both surfaces, and neutral delta."""
+    base = {
+        "capital": 1500.0,
+        "net_delta": 1.0,
+        "pnl_atm": 40.0,
+        "green_sigma_sym": 1.5,
+        "beta0_green_sigma_sym": 1.4,
+        "physical_ev": 25.0,
+        "modelled_pop": 82.0,
+        "iv_shock_span": 15.0,
+        "scenarios": [{"id": "iv_up_3", "delta_from_baseline": -5.0, "passes_atm": True}],
+        "audit": {"overall": "PASS", "gates": [{"id": "expectancy_gate", "status": "PASS"}]},
+    }
+    good = enrich_and_classify_candidate(dict(base), min_band_sigma=1.0)
+    assert good["eligibility"] == "QUALIFIED"
+    assert good["rejection_reasons"] == []
+
+    # Negative EV -> REJECTED
+    neg_ev = dict(base, physical_ev=-5.0)
+    enrich_and_classify_candidate(neg_ev, min_band_sigma=1.0)
+    assert neg_ev["eligibility"] == "REJECTED"
+    assert "negative_ev" in neg_ev["rejection_reasons"]
+
+    # Beta mirage (realistic 2.0 sigma, flat-IV 0.2 sigma) -> NOT QUALIFIED
+    mirage = dict(base, green_sigma_sym=2.0, beta0_green_sigma_sym=0.2)
+    enrich_and_classify_candidate(mirage, min_band_sigma=1.0)
+    assert mirage["eligibility"] != "QUALIFIED"
+    assert "beta_mirage" in mirage["rejection_reasons"]
+
+    # Audit WARN -> WARN (never QUALIFIED)
+    audit_warn = dict(base, audit={"overall": "WARN", "gates": [{"id": "vol_robustness", "status": "WARN"}]})
+    enrich_and_classify_candidate(audit_warn, min_band_sigma=1.0)
+    assert audit_warn["eligibility"] == "WARN"
+
+    # Audit FAIL -> REJECTED
+    audit_fail = dict(base, audit={"overall": "FAIL", "gates": [{"id": "liquidity_quality", "status": "FAIL"}]})
+    enrich_and_classify_candidate(audit_fail, min_band_sigma=1.0)
+    assert audit_fail["eligibility"] == "REJECTED"
+
+
+def test_ranking_modes_and_pareto_front_are_constraint_first():
+    """QUALIFIED always outranks WARN which always outranks REJECTED across all 3 rank modes."""
+    cands = [
+        {
+            "id": "rej_wide",
+            "eligibility": "REJECTED",
+            "capital": 1000.0,
+            "physical_ev": 100.0,
+            "green_sigma_sym": 2.5,
+            "beta0_green_sigma_sym": 2.5,
+            "modelled_pop": 95.0,
+            "iv_deterioration": 1.0,
+            "rolling_green": [{"green_sigma_sym": 2.0}],
+            "legs": [1, 2, 3, 4],
+        },
+        {
+            "id": "qual_wide",
+            "eligibility": "QUALIFIED",
+            "capital": 1500.0,
+            "physical_ev": 30.0,
+            "green_sigma_sym": 1.8,
+            "beta0_green_sigma_sym": 1.7,
+            "modelled_pop": 92.0,
+            "iv_deterioration": 2.0,
+            "rolling_green": [{"green_sigma_sym": 1.2}, {"green_sigma_sym": 1.8}],
+            "legs": [1, 2, 3, 4],
+        },
+        {
+            "id": "qual_ev",
+            "eligibility": "QUALIFIED",
+            "capital": 600.0,
+            "physical_ev": 36.0,
+            "green_sigma_sym": 1.2,
+            "beta0_green_sigma_sym": 1.2,
+            "modelled_pop": 80.0,
+            "iv_deterioration": 1.5,
+            "rolling_green": [{"green_sigma_sym": 1.0}, {"green_sigma_sym": 1.2}],
+            "legs": [1, 2, 3, 4],
+        },
+        {
+            "id": "warn_mid",
+            "eligibility": "WARN",
+            "capital": 1200.0,
+            "physical_ev": 40.0,
+            "green_sigma_sym": 0.9,
+            "beta0_green_sigma_sym": 0.9,
+            "modelled_pop": 75.0,
+            "iv_deterioration": 2.0,
+            "rolling_green": [{"green_sigma_sym": 0.8}],
+            "legs": [1, 2, 3, 4],
+        },
+    ]
+    mark_pareto_front(cands)
+    assert cands[0]["pareto_optimal"] is False  # REJECTED never enters Pareto when QUALIFIED exist
+    assert cands[1]["pareto_optimal"] is True
+    assert cands[2]["pareto_optimal"] is True
+
+    for mode in ("balanced", "buffer", "expectancy"):
+        ordered = rank_candidates(cands, sort_mode=mode)
+        tiers = [{"QUALIFIED": 0, "WARN": 1, "REJECTED": 2}[c["eligibility"]] for c in ordered]
+        assert tiers == sorted(tiers), f"Constraint-first violated for {mode}"
+    assert rank_candidates(cands, sort_mode="buffer")[0]["id"] == "qual_wide"
+    assert rank_candidates(cands, sort_mode="expectancy")[0]["id"] == "qual_ev"
+
+
+def test_deterministic_candidate_ids_across_subprocesses():
+    """Candidate IDs use deterministic SHA-256 and never change across Python hash seeds."""
+    code = (
+        "import json; from backend.synthetic_feed import generate_synthetic_chain; "
+        "from backend.pricing import evaluate_candidate; "
+        "s, cv, cs = generate_synthetic_chain('SPY', spot=704.0, min_dte=3, max_dte=21, term_regime='normal', dividend_amount=0.0); "
+        "by = {}; [by.setdefault(c.expiration, []).append(c) for c in cs]; "
+        "exps = sorted(by.keys(), key=lambda e: by[e][0].dte); "
+        "f, b = exps[0], exps[-1]; "
+        "pick = lambda e, r, k: min([c for c in by[e] if c.right == r], key=lambda c: abs(c.strike - k)); "
+        "legs = [(pick(f,'C',715),-1),(pick(f,'P',693),-1),(pick(b,'C',720),1),(pick(b,'P',688),1)]; "
+        "res = evaluate_candidate('Det', 'milp', legs, s, cv, 3.0, -1.0, 0.0, rv_iv_ratio=0.9); "
+        "print(json.dumps(res['id']))"
     )
-    ids_by_seed = []
-    for hseed in ("11", "987654"):
-        env = dict(os.environ, PYTHONHASHSEED=hseed)
-        res = subprocess.run(
-            [sys.executable, "-c", snippet],
-            check=True,
+    ids = []
+    for seed in ("11", "99991"):
+        p = subprocess.run(
+            ["python3", "-c", code],
+            cwd=str(REPO_ROOT),
+            env={"PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", "PYTHONHASHSEED": seed},
             capture_output=True,
             text=True,
-            env=env,
+            check=True,
         )
-        ids_by_seed.append(res.stdout.strip())
-    assert ids_by_seed[0] != ""
-    assert ids_by_seed[0] == ids_by_seed[1], f"Non-deterministic IDs across PYTHONHASHSEED: {ids_by_seed}"
+        ids.append(json.loads(p.stdout.strip()))
+    assert ids[0] == ids[1]
 
 
-def test_f29_d1_strict_qualification_and_qualified_only_filter():
-    """QUALIFIED requires PASS audit + positive EV + symmetric buffer >= threshold + neutral delta; WARN is strictly separate."""
-    # Synthetic unit checks on enrich_and_classify_candidate
-    base_pass = {
-        "capital": 1000.0,
-        "net_delta": 1.0,
-        "pnl_atm": 25.0,
-        "symmetric_atm_buffer_pct": 2.5,
-        "robust_atm_buffer_pct": 2.1,
-        "physical_ev": 30.0,
-        "net_volga": 0.5,
-        "net_vanna": 0.1,
-        "net_wvega": 2.0,
-        "scenarios": [],
-        "audit": {"overall": "PASS", "gates": []},
-    }
-    assert enrich_and_classify_candidate(dict(base_pass), delta_limit=5.0, min_sym_buffer_pct=2.0)["eligibility"] == "QUALIFIED"
-
-    # Narrow symmetric buffer with PASS audit must be WARN, NEVER QUALIFIED
-    narrow = dict(base_pass, symmetric_atm_buffer_pct=1.4)
-    out_narrow = enrich_and_classify_candidate(narrow, delta_limit=5.0, min_sym_buffer_pct=2.0)
-    assert out_narrow["eligibility"] == "WARN"
-    assert "narrow_sym_buffer" in out_narrow["rejection_reasons"]
-
-    # Negative physical EV with PASS audit must be REJECTED, NEVER QUALIFIED
-    neg_ev = dict(base_pass, physical_ev=-5.0)
-    out_neg = enrich_and_classify_candidate(neg_ev, delta_limit=5.0, min_sym_buffer_pct=2.0)
-    assert out_neg["eligibility"] == "REJECTED"
-    assert "negative_ev" in out_neg["rejection_reasons"]
-
-    # WARN audit with good metrics must be WARN, NEVER QUALIFIED
-    warn_audit = dict(base_pass, audit={"overall": "WARN", "gates": []})
-    assert enrich_and_classify_candidate(warn_audit, delta_limit=5.0, min_sym_buffer_pct=2.0)["eligibility"] == "WARN"
-
-    # End-to-end discovery scan with qualified_only=True at rv_iv_ratio=0.75, hold_days=5.0
-    spot, curve, _, by_exp = _spy_chain()
-    q_cands, q_diag = run_discovery_scan(
-        by_exp=by_exp,
-        spot=spot,
-        curve=curve,
-        hold_days=5.0,
-        beta=-1.0,
-        max_cap=0.0,
-        mode="all",
-        rv_iv_ratio=0.75,
-        qualified_only=True,
+def test_slider_continuity_no_expiry_beta_snap_in_ts():
+    """
+    With applyBetaAtExpiry=true (the default store policy), dragging the time slider all the way
+    to frontDte must NEVER produce a discontinuous beta-snap jump, and selectedPnl(frontDte) == expiryPnl.
+    """
+    spot, curve, contracts = generate_synthetic_chain(
+        "SPY", spot=704.0, min_dte=5.0, max_dte=45.0, term_regime="normal", dividend_amount=0.0
     )
-    assert len(q_cands) >= 2, f"Expected genuine QUALIFIED structures at rv=0.75, hold=5d, got {len(q_cands)}"
-    for c in q_cands:
-        assert c["eligibility"] == "QUALIFIED"
-        assert c["audit"]["overall"] == "PASS"
-        assert float(c["physical_ev"]) > 0.0
-        assert float(c["symmetric_atm_buffer_pct"]) >= 2.0 - 1e-9
-    assert q_diag["eligibility_counts"]["warn"] == 0
-    assert q_diag["eligibility_counts"]["rejected"] == 0
+    by = group_by_exp(contracts)
+    exps = list(by.keys())
+    f, b = exps[0], exps[-1]
+    pick = lambda e, r, k: min([c for c in by[e] if c.right == r], key=lambda c: abs(c.strike - k))
+    legs = [(pick(f, "C", 718), -1), (pick(f, "P", 690), -1), (pick(b, "C", 726), 1), (pick(b, "P", 682), 1)]
+    ts_legs = [
+        {
+            "uid": f"l{i}",
+            "enabled": True,
+            "symbol": c.symbol,
+            "expiration": c.expiration,
+            "dte": c.dte,
+            "strike": c.strike,
+            "right": c.right,
+            "qty": q,
+            "bid": c.bid,
+            "ask": c.ask,
+            "mid": c.mid,
+            "entryPrice": round(c.mid + (0.15 * (c.ask - c.bid) if q > 0 else -0.15 * (c.ask - c.bid)), 4),
+            "baseIvPct": round(c.iv * 100.0, 4),
+            "currentIvPct": round(c.iv * 100.0, 4),
+            "ivLocked": False,
+            "oi": c.oi,
+            "volume": c.volume,
+        }
+        for i, (c, q) in enumerate(legs)
+    ]
+    payload = {"spot": spot, "curve": curve.to_dict(), "legs": ts_legs, "frontDte": legs[0][0].dte}
+    js = f"""
+    import fs from 'node:fs';
+    import {{ computeFullPayoffBundle }} from '{BLACK76_TS.as_posix()}';
+    const d = JSON.parse(fs.readFileSync(0, 'utf8'));
+    const mk = (days) => computeFullPayoffBundle(d.legs, {{
+      spot: d.spot, curve: d.curve, daysForward: days, tradingHoursOnly: false,
+      globalIvOffsetPct: 0, spotVolBeta: -1.0, termTiltPct: 0,
+      useRealisticSlippage: true, pricingMode: 'realistic', applyBetaAtExpiry: true, rvIvRatio: 0.9
+    }}, d.spot - 40, d.spot + 40, 81);
+    const bNear = mk(d.frontDte - 5 / 1440);
+    const bExp = mk(d.frontDte);
+    // Evaluate on common uniform subset by matching price
+    const nearMap = new Map(bNear.prices.map((p, i) => [p.toFixed(4), bNear.selectedPnl[i]]));
+    let maxStep = 0;
+    for (let i = 0; i < bExp.prices.length; i++) {{
+      const prev = nearMap.get(bExp.prices[i].toFixed(4));
+      if (prev !== undefined) maxStep = Math.max(maxStep, Math.abs(bExp.selectedPnl[i] - prev));
+    }}
+    const maxExpSelfDiff = Math.max(...bExp.selectedPnl.map((v, i) => Math.abs(v - bExp.expiryPnl[i])));
+    console.log(JSON.stringify({{ maxStep, maxExpSelfDiff }}));
+    """
+    proc = subprocess.run(
+        ["node", "--experimental-strip-types", "--input-type=module", "-e", js],
+        input=json.dumps(payload),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    out = json.loads(proc.stdout.strip())
+    assert out["maxStep"] < 25.0, f"Discontinuous jump at frontDte: ${out['maxStep']:.2f}"
+    assert out["maxExpSelfDiff"] < 1e-6, f"selectedPnl(frontDte) != expiryPnl: {out['maxExpSelfDiff']}"

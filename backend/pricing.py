@@ -1336,9 +1336,14 @@ def price_structure_grid(
     back_iv_shift: float = 0.0,
     put_iv_shift: float = 0.0,
     call_iv_shift: float = 0.0,
+    front_ref: Optional[Tuple[float, float]] = None,
 ) -> np.ndarray:
     """
-    Computes realistic P&L across S_grid at T + days_forward using Implied-Forward Black-76:
+    Computes realistic P&L across S_grid at T + days_forward using Implied-Forward Black-76.
+    `front_ref=(front_dte, front_atm_iv)` pins the forward-variance reference so that a single
+    leg's P&L column is EXACTLY the additive contribution it makes inside a larger structure
+    (used by the MILP to build linear scenario rows that match `evaluate_candidate`).
+    Details:
       - Per-expiration forward projection F_e(S, days_forward) accounting for crossed dividends
       - Spot-vol correlation beta scaled by min(1.6, sqrt(30 / max(DTE, 5)))
       - Optional term-structure tilt, tenor twist (front/back IV shifts), and skew (put/call IV shifts)
@@ -1362,7 +1367,10 @@ def price_structure_grid(
     max_dte = max(dtes) if dtes else 30.0
     dte_span = max(max_dte - min_dte, 1.0)
     multi_exp = len(set(dtes)) > 1
-    front_dte, front_atm_iv = front_reference(legs, curve, per_leg_iv_offsets)
+    if front_ref is not None:
+        front_dte, front_atm_iv = front_ref
+    else:
+        front_dte, front_atm_iv = front_reference(legs, curve, per_leg_iv_offsets)
 
     for c, q in legs:
         if q == 0:
@@ -2390,20 +2398,28 @@ def run_truth_audit(
     wide_legs = [
         f"{c.strike:g}{c.right} ({((c.ask - c.bid) / max(c.mid, 0.05)) * 100:.0f}%)"
         for c, q in legs
-        if q != 0 and ((c.ask - c.bid) / max(c.mid, 0.05)) > 0.10
+        if q != 0 and (c.ask - c.bid) > 0.03 and ((c.ask - c.bid) / max(c.mid, 0.05)) > 0.10
     ]
     very_wide_legs = [
-        c for c, q in legs if q != 0 and ((c.ask - c.bid) / max(c.mid, 0.05)) > 0.22
+        f"{c.strike:g}{c.right} (${c.bid:.2f}/${c.ask:.2f})"
+        for c, q in legs
+        if q != 0 and (c.ask - c.bid) > 0.05 and ((c.ask - c.bid) / max(c.mid, 0.05)) > 0.22
     ]
     ba_vs_maxp = (total_ba_dollars / max(max_profit, 1.0)) * 100.0 if max_profit > 0 else 999.0
 
     if max_profit <= 0 or very_wide_legs or ba_vs_maxp > 75.0:
         lq_status = "FAIL"
         lq_val = f"{min(ba_vs_maxp, 999):.0f}% B/A"
-        lq_detail = (
-            f"Full bid-ask width (${total_ba_dollars:.0f}, entry slip ~${entry_slip_dollars:.0f}) consumes "
-            f"{ba_vs_maxp:.0f}% of realistic max profit."
-        )
+        fail_bits = []
+        if max_profit <= 0:
+            fail_bits.append("Non-positive max profit")
+        if very_wide_legs:
+            fail_bits.append("Very wide spread (>22% & >$0.05): " + ", ".join(very_wide_legs))
+        if ba_vs_maxp > 75.0:
+            fail_bits.append(
+                f"Full bid-ask width (${total_ba_dollars:.0f}, entry slip ~${entry_slip_dollars:.0f}) consumes {ba_vs_maxp:.0f}% of max profit"
+            )
+        lq_detail = "; ".join(fail_bits)
     elif low_oi_legs or wide_legs or one_sided_legs or stale_legs or ba_vs_maxp > 35.0:
         lq_status = "WARN"
         lq_val = f"{ba_vs_maxp:.0f}% B/A"
@@ -2640,6 +2656,42 @@ def evaluate_candidate(
     upper_search_bound = round(float(atm_geom["upper_bound"]), 2) if atm_geom["atm_profitable"] else None
     buffer_pct = total_width_pct
 
+    # Sigma-denominated green band: how many standard deviations (front ATM IV, selected hold
+    # horizon) the CONNECTED profitable zone around spot extends on each side. Evaluated at the
+    # selected horizon AND at half of it so the band is shown to "roll" with time.
+    sd_move_pct = max(sd_move / max(spot, 1e-9) * 100.0, 1e-9)
+    green_sigma_down = min(downside_buffer_pct / sd_move_pct, 6.0)
+    green_sigma_up = min(upside_buffer_pct / sd_move_pct, 6.0)
+    green_sigma_sym = min(symmetric_atm_buffer_pct / sd_move_pct, 6.0)
+    if abs(spot_vol_beta) > 1e-6:
+        b0_scalar, b0_grid = _make_structure_scalar_and_grid_eval(
+            clean_legs, spot, eval_days, curve=curve, spot_vol_beta=0.0
+        )
+        b0_geom = find_atm_profit_interval(
+            b0_scalar, spot, lo_canon, hi_canon, n_side=48, grid_eval_fn=b0_grid, strikes=leg_strikes
+        )
+        beta0_green_sigma_sym = min(b0_geom["symmetric_atm_buffer_pct"] / sd_move_pct, 6.0)
+    else:
+        beta0_green_sigma_sym = green_sigma_sym
+    rolling_green: List[dict] = [
+        {"hold_frac": 1.0, "days": round(eval_days, 4), "sd_pct": round(sd_move_pct, 3),
+         "green_sigma_sym": round(green_sigma_sym, 3)}
+    ]
+    h_half = max(eval_days * 0.5, 0.05)
+    if h_half < eval_days - 1e-6:
+        sc_half, grid_half = _make_structure_scalar_and_grid_eval(
+            clean_legs, spot, h_half, curve=curve, spot_vol_beta=spot_vol_beta
+        )
+        geom_half = find_atm_profit_interval(
+            sc_half, spot, lo_canon, hi_canon, n_side=48, grid_eval_fn=grid_half, strikes=leg_strikes
+        )
+        sd_half_pct = max(sigma_ref * math.sqrt(h_half / 365.0) * 100.0, 1e-9)
+        rolling_green.insert(
+            0,
+            {"hold_frac": 0.5, "days": round(h_half, 4), "sd_pct": round(sd_half_pct, 3),
+             "green_sigma_sym": round(min(geom_half["symmetric_atm_buffer_pct"] / sd_half_pct, 6.0), 3)},
+        )
+
     # 10-Scenario Factorized Matrix & Robust ATM Interval Intersection
     sym_guess = clean_legs[0][0].symbol.split("_")[0] if "_" in clean_legs[0][0].symbol else ""
     scen_summary = compute_scenario_matrix(
@@ -2814,6 +2866,12 @@ def evaluate_candidate(
         "total_width_pct": round(total_width_pct, 2),
         "buffer_asymmetry": round(buffer_asymmetry, 3),
         "buffer_pct": round(buffer_pct, 2),
+        "sd_move_pct": round(sd_move_pct, 3),
+        "green_sigma_down": round(green_sigma_down, 3),
+        "green_sigma_up": round(green_sigma_up, 3),
+        "green_sigma_sym": round(green_sigma_sym, 3),
+        "beta0_green_sigma_sym": round(beta0_green_sigma_sym, 3),
+        "rolling_green": rolling_green,
         "green_intervals": green_intervals,
         "breakevens": breakevens,
         "robust_atm_buffer_pct": scen_summary["robust_atm_buffer_pct"],

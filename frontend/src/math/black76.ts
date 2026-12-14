@@ -225,6 +225,11 @@ export interface CurveBundle {
   downsideBufferPct: number;
   upsideBufferPct: number;
   symmetricAtmBufferPct: number;
+  sdMovePct: number;
+  greenSigmaDown: number;
+  greenSigmaUp: number;
+  greenSigmaSym: number;
+  beta0GreenSigmaSym: number;
   totalWidthPct: number;
   bufferAsymmetry: number;
   lowerCensored: boolean;
@@ -2054,6 +2059,11 @@ export function computeFullPayoffBundle(
       downsideBufferPct: 0,
       upsideBufferPct: 0,
       symmetricAtmBufferPct: 0,
+      sdMovePct: 0,
+      greenSigmaDown: 0,
+      greenSigmaUp: 0,
+      greenSigmaSym: 0,
+      beta0GreenSigmaSym: 0,
       totalWidthPct: 0,
       bufferAsymmetry: 0,
       lowerCensored: false,
@@ -2237,6 +2247,18 @@ export function computeFullPayoffBundle(
   const bufferAsymmetry = atmGeom.buffer_asymmetry;
   const bufferPct = totalWidthPct;
 
+  // Sigma-denominated green band at the current slider horizon (matching Python evaluate_candidate)
+  const sdMovePct = Math.max((sd1Move / Math.max(spot, 1e-9)) * 100.0, 1e-9);
+  const greenSigmaDown = Math.min(downsideBufferPct / sdMovePct, 6.0);
+  const greenSigmaUp = Math.min(upsideBufferPct / sdMovePct, 6.0);
+  const greenSigmaSym = Math.min(symmetricAtmBufferPct / sdMovePct, 6.0);
+  const effBetaNow = resolveEffectiveBeta(clampedDaysFwd, frontDte, params);
+  let beta0GreenSigmaSym = greenSigmaSym;
+  if (Math.abs(effBetaNow) > 1e-6) {
+    const b0Geom = findAtmProfitInterval(fastRnEval, spot, canonLo, canonHi, 48, legStrikes);
+    beta0GreenSigmaSym = Math.min(b0Geom.symmetric_atm_buffer_pct / sdMovePct, 6.0);
+  }
+
   // 10-Scenario Factorized Matrix & Robust Intersection
   const scenSummary = computeScenarioMatrixClient(
     active,
@@ -2271,24 +2293,41 @@ export function computeFullPayoffBundle(
   }
 
   // -------------------------------------------------------------------------
-  // 2. VISUAL CHART CURVES ON [loP, hiP] (zoomed domain only affects rendering)
+  // 2. VISUAL CHART CURVES ON [loP, hiP] (uniform grid + exact leg strike & spot knots)
   // -------------------------------------------------------------------------
-  const prices: number[] = new Array(numPoints);
-  const selectedPnl: number[] = new Array(numPoints);
-  const selectedRoc: number[] = new Array(numPoints);
-  const t0Pnl: number[] = new Array(numPoints);
-  const expiryPnl: number[] = new Array(numPoints);
-  const constIvGhostPnl: number[] = new Array(numPoints);
-  const deltaCurve: number[] = new Array(numPoints);
-  const gammaCurve: number[] = new Array(numPoints);
-  const thetaCurve: number[] = new Array(numPoints);
-  const vegaCurve: number[] = new Array(numPoints);
-  const wvegaCurve: number[] = new Array(numPoints);
-
   const step = (hiP - loP) / (numPoints - 1);
+  const rawPricePts: number[] = [];
   for (let i = 0; i < numPoints; i++) {
-    const S = loP + i * step;
-    prices[i] = S;
+    rawPricePts.push(loP + i * step);
+  }
+  if (spot >= loP && spot <= hiP) rawPricePts.push(spot);
+  for (const k of legStrikes) {
+    if (k >= loP && k <= hiP) rawPricePts.push(k);
+  }
+  for (const be of breakevens) {
+    if (be >= loP && be <= hiP) rawPricePts.push(be);
+  }
+  rawPricePts.sort((a, b) => a - b);
+  const prices: number[] = [];
+  for (const p of rawPricePts) {
+    if (prices.length === 0 || p - prices[prices.length - 1] > 1e-4) {
+      prices.push(p);
+    }
+  }
+  const nVis = prices.length;
+  const selectedPnl: number[] = new Array(nVis);
+  const selectedRoc: number[] = new Array(nVis);
+  const t0Pnl: number[] = new Array(nVis);
+  const expiryPnl: number[] = new Array(nVis);
+  const constIvGhostPnl: number[] = new Array(nVis);
+  const deltaCurve: number[] = new Array(nVis);
+  const gammaCurve: number[] = new Array(nVis);
+  const thetaCurve: number[] = new Array(nVis);
+  const vegaCurve: number[] = new Array(nVis);
+  const wvegaCurve: number[] = new Array(nVis);
+
+  for (let i = 0; i < nVis; i++) {
+    const S = prices[i];
 
     const sel = evaluatePositionAtPoint(active, S, clampedDaysFwd, params);
     const t0 = evaluatePositionAtPoint(active, S, 0.0, params);
@@ -2380,6 +2419,11 @@ export function computeFullPayoffBundle(
     downsideBufferPct,
     upsideBufferPct,
     symmetricAtmBufferPct,
+    sdMovePct,
+    greenSigmaDown,
+    greenSigmaUp,
+    greenSigmaSym,
+    beta0GreenSigmaSym,
     totalWidthPct,
     bufferAsymmetry,
     lowerCensored: atmGeom.lower_censored,
@@ -2695,8 +2739,12 @@ export function computeClientTruthAudit(
     (l) => l.one_sided || l.bid === 0.0 || (l.quote_flags ?? []).includes('one_sided')
   );
   const staleLegs = active.filter((l) => (l.quote_flags ?? []).includes('stale'));
-  const wideLegs = active.filter((l) => (l.ask - l.bid) / Math.max(l.mid, 0.05) > 0.1);
-  const veryWideLegs = active.filter((l) => (l.ask - l.bid) / Math.max(l.mid, 0.05) > 0.22);
+  const wideLegs = active.filter(
+    (l) => l.ask - l.bid > 0.03 && (l.ask - l.bid) / Math.max(l.mid, 0.05) > 0.1
+  );
+  const veryWideLegs = active.filter(
+    (l) => l.ask - l.bid > 0.05 && (l.ask - l.bid) / Math.max(l.mid, 0.05) > 0.22
+  );
   const baVsMaxP = maxProfit > 0 ? (totalBaDollars / Math.max(maxProfit, 1.0)) * 100.0 : 999.0;
 
   let lqStatus: 'PASS' | 'WARN' | 'FAIL' = 'PASS';
@@ -2720,10 +2768,12 @@ export function computeClientTruthAudit(
       lqStatus === 'PASS'
         ? `Tight spreads ($${totalBaDollars.toFixed(0)} total width, ${baVsMaxP.toFixed(0)}% of max profit) and OI >= 50.`
         : `Total bid-ask width is $${totalBaDollars.toFixed(0)} (${baVsMaxP.toFixed(0)}% of max profit)${
-            oneSided.length ? `; ${oneSided.length} zero-bid leg(s)` : ''
-          }${staleLegs.length ? `; ${staleLegs.length} stale leg(s)` : ''}${
-            lowOi.length ? `; ${lowOi.length} leg(s) OI < 50` : ''
-          }${wideLegs.length ? `; ${wideLegs.length} leg(s) spread > 10% mid` : ''}.`,
+            veryWideLegs.length ? `; ${veryWideLegs.length} very wide leg(s) (>22% & >$0.05)` : ''
+          }${oneSided.length ? `; ${oneSided.length} zero-bid leg(s)` : ''}${
+            staleLegs.length ? `; ${staleLegs.length} stale leg(s)` : ''
+          }${lowOi.length ? `; ${lowOi.length} leg(s) OI < 50` : ''}${
+            wideLegs.length ? `; ${wideLegs.length} leg(s) spread > 10% mid` : ''
+          }.`,
   });
 
   const passCount = gates.filter((g) => g.status === 'PASS').length;

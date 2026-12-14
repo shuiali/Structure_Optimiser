@@ -158,32 +158,15 @@ class ScanRequest(_StrictModel):
     max_capital: float = Field(default=0.0, ge=0.0, le=100_000_000.0)
     hold_days: float = Field(default=3.0, ge=0.0, le=1_825.0)
     spot_vol_beta: Optional[float] = Field(default=None, ge=-10.0, le=10.0)
-    mode: Literal[
-        "all",
-        "custom_3leg",
-        "triple_exp",
-        "flyagonal",
-        "zero_vega_convexity",
-        "milp",
-    ] = "all"
-    rank_mode: Literal[
-        "balanced",
-        "robust_buffer",
-        "expectancy",
-        "iv_robust",
-        "long_vol_convexity",
-        "score",
-    ] = "balanced"
-    max_leg_qty: int = Field(default=3, ge=1, le=20)
-    min_sym_buffer_pct: float = Field(default=2.0, ge=0.0, le=100.0)
-    enable_beam_search: bool = True
-    balance_wvega: bool = True
+    rank_mode: Literal["balanced", "buffer", "expectancy"] = "balanced"
+    max_leg_qty: int = Field(default=3, ge=1, le=10)
+    min_band_sigma: float = Field(default=1.0, ge=0.0, le=6.0)
     allow_fallback: bool = True
     live_only: bool = False
     reject_zero_bid: bool = False
     reject_stale: bool = False
     max_quote_age_sec: float = Field(default=300.0, gt=0.0, le=86_400.0)
-    rv_iv_ratio: float = Field(default=1.0, gt=0.0, le=5.0)
+    rv_iv_ratio: float = Field(default=0.90, gt=0.0, le=5.0)
     robust_policy: Literal["iv_robust", "long_vol_convexity"] = "iv_robust"
     qualified_only: bool = False
 
@@ -442,14 +425,11 @@ async def api_scan(req: ScanRequest) -> dict:
         hold_days=req.hold_days,
         beta=beta,
         max_cap=req.max_capital,
-        mode=req.mode,
-        balance_wvega=req.balance_wvega,
         rv_iv_ratio=req.rv_iv_ratio,
         robust_policy=req.robust_policy,
         rank_mode=req.rank_mode,
         max_leg_qty=req.max_leg_qty,
-        min_sym_buffer_pct=req.min_sym_buffer_pct,
-        enable_beam_search=req.enable_beam_search,
+        min_band_sigma=req.min_band_sigma,
         max_results=36,
         qualified_only=req.qualified_only,
     )

@@ -1,7 +1,5 @@
 import React, { useState } from 'react';
 import {
-  Activity,
-  Briefcase,
   ChevronDown,
   KeyRound,
   Layers,
@@ -13,7 +11,6 @@ import { useAppStore } from '../store/useAppStore';
 
 export const TopCommandBar: React.FC = () => {
   const {
-    activeTab,
     symbol,
     source,
     termRegime,
@@ -26,16 +23,14 @@ export const TopCommandBar: React.FC = () => {
     maxDte,
     holdDays,
     maxCapital,
-    mode,
+    minBandSigma,
     isScanning,
     spot,
-    sourceUsed,
     dataSource,
     liveOnly,
     quoteHygiene,
     contractsLoaded,
     expirations,
-    paperSummary,
     setField,
     runScan,
   } = useAppStore();
@@ -307,19 +302,25 @@ export const TopCommandBar: React.FC = () => {
             />
           </div>
 
-          <select
-            aria-label="Discovery optimizer engine"
-            value={mode}
-            onChange={(e) => setField('mode', e.target.value as typeof mode)}
-            className="h-7 bg-[#090d14] border border-[#1e293b] rounded px-1.5 text-[11px] text-[#f8fafc] focus:outline-none focus:border-cyan-400"
+          <div
+            className="flex items-center bg-[#090d14] border border-[#1e293b] rounded px-1.5 h-7 text-[11px]"
+            title="Target minimum symmetric green band around ATM (in standard deviations)"
           >
-            <option value="all">All 5 Engines</option>
-            <option value="custom_3leg">3-Leg Term-Spread</option>
-            <option value="triple_exp">3-Exp Flat-Tent</option>
-            <option value="flyagonal">Flyagonal / Diag</option>
-            <option value="zero_vega_convexity">Zero-Vega / Vomma</option>
-            <option value="milp">MILP Free-Form</option>
-          </select>
+            <span className="text-[#94a3b8] mr-1">Target</span>
+            <select
+              aria-label="Target green sigma band"
+              value={minBandSigma}
+              onChange={(e) => setField('minBandSigma', Number(e.target.value))}
+              className="bg-transparent font-mono text-[#67e8f9] focus:outline-none cursor-pointer"
+            >
+              <option value={0.5} className="bg-[#090d14]">±0.5σ</option>
+              <option value={0.75} className="bg-[#090d14]">±0.75σ</option>
+              <option value={1.0} className="bg-[#090d14]">±1.0σ</option>
+              <option value={1.25} className="bg-[#090d14]">±1.25σ</option>
+              <option value={1.5} className="bg-[#090d14]">±1.5σ</option>
+              <option value={2.0} className="bg-[#090d14]">±2.0σ</option>
+            </select>
+          </div>
 
           <button
             type="button"
@@ -332,45 +333,9 @@ export const TopCommandBar: React.FC = () => {
             ) : (
               <Radar className="w-3.5 h-3.5" aria-hidden="true" />
             )}
-            <span>{isScanning ? 'Scanning…' : 'Scan'}</span>
+            <span>{isScanning ? 'Solving MILP…' : 'Scan MILP'}</span>
           </button>
         </div>
-
-        {/* Workspace Switcher Tabs */}
-        <nav
-          aria-label="Primary workspace tabs"
-          className="flex items-center bg-[#090d14] border border-[#1e293b] rounded p-0.5 h-7 shrink-0"
-        >
-          <button
-            type="button"
-            onClick={() => setField('activeTab', 'lab')}
-            className={`px-2.5 h-5.5 rounded text-[11px] font-medium flex items-center gap-1.5 transition cursor-pointer ${
-              activeTab === 'lab'
-                ? 'bg-[#1e293b] text-[#f8fafc]'
-                : 'text-[#94a3b8] hover:text-[#f8fafc]'
-            }`}
-          >
-            <Activity className="w-3.5 h-3.5 text-cyan-400" aria-hidden="true" />
-            <span>Payoff Lab</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setField('activeTab', 'paper')}
-            className={`px-2.5 h-5.5 rounded text-[11px] font-medium flex items-center gap-1.5 transition cursor-pointer ${
-              activeTab === 'paper'
-                ? 'bg-[#1e293b] text-[#f8fafc]'
-                : 'text-[#94a3b8] hover:text-[#f8fafc]'
-            }`}
-          >
-            <Briefcase className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" />
-            <span>Paper Desk</span>
-            {paperSummary.open_count > 0 && (
-              <span className="px-1.5 rounded-full bg-emerald-500/20 text-emerald-300 font-mono text-[10px]">
-                {paperSummary.open_count}
-              </span>
-            )}
-          </button>
-        </nav>
       </div>
 
       {/* Compact Term-Structure & Implied Forward Strip (24px) */}

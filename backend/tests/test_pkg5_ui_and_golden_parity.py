@@ -258,6 +258,8 @@ def test_t1_golden_python_vs_ts_parity_normal_and_dividend_fixtures():
         pnlAtm: b.spotGreeks.pnl,
         symmetricAtmBufferPct: b.symmetricAtmBufferPct,
         robustAtmBufferPct: b.robustAtmBufferPct,
+        greenSigmaSym: b.greenSigmaSym,
+        beta0GreenSigmaSym: b.beta0GreenSigmaSym,
       }};
     }}
     console.log(JSON.stringify(out));
@@ -276,6 +278,8 @@ def test_t1_golden_python_vs_ts_parity_normal_and_dividend_fixtures():
         assert abs(ts_res["modelledPop"] - py_res["modelled_pop"]) < 0.15
         assert abs(ts_res["symmetricAtmBufferPct"] - py_res["symmetric_atm_buffer_pct"]) < 0.08
         assert abs(ts_res["robustAtmBufferPct"] - py_res["robust_atm_buffer_pct"]) < 0.08
+        assert abs(ts_res["greenSigmaSym"] - py_res["green_sigma_sym"]) < 0.08, (key, ts_res["greenSigmaSym"], py_res["green_sigma_sym"])
+        assert abs(ts_res["beta0GreenSigmaSym"] - py_res["beta0_green_sigma_sym"]) < 0.08, (key, ts_res["beta0GreenSigmaSym"], py_res["beta0_green_sigma_sym"])
 
 
 def test_t1_golden_calendar_dst_locked_iv_optionstrat_and_undefined_risk():
@@ -584,4 +588,8 @@ def test_f31_v4_ui_pointer_touch_timezone_and_input_clamps():
 
     sidebar_src = (REPO_ROOT / "frontend/src/components/ScannerSidebar.tsx").read_text()
     assert "c.eligibility === 'QUALIFIED' || c.audit?.overall === 'PASS'" not in sidebar_src
-    assert "es5 >= 0 ? '+$' : '-$'" in sidebar_src
+    assert "green_sigma_sym" in sidebar_src
+    assert "beta0_green_sigma_sym" in sidebar_src
+
+    store_src = (REPO_ROOT / "frontend/src/store/useAppStore.ts").read_text()
+    assert "applyBetaAtExpiry: true" in store_src

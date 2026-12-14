@@ -27,13 +27,30 @@ from backend.optimizers import (
     new_search_diagnostics,
     rank_candidates,
     run_discovery_scan,
-    run_local_perturbation_beam_search,
-    search_custom_3leg,
-    search_flyagonal_flydagonal,
     search_milp_structures,
-    search_triple_expiration,
-    search_zero_vega_convexity,
 )
+
+
+def _sample_multi_exp_cand(by_exp, spot, curve, hold_days=3.0, beta=-1.0, rv_iv_ratio=0.85):
+    """Builds a deterministic defined-risk 3-expiration calendar/diagonal candidate for pricing parity tests."""
+    exps = sorted(by_exp.keys(), key=lambda e: by_exp[e][0].dte)
+    f_exp = exps[0]
+    m_exp = exps[len(exps) // 2]
+    b_exp = exps[-1]
+    pick = lambda ek, right, tgt: min(
+        [c for c in by_exp[ek] if c.right == right], key=lambda c: abs(c.strike - tgt)
+    )
+    legs = [
+        (pick(f_exp, "C", spot * 1.01), -1),
+        (pick(f_exp, "P", spot * 0.99), -1),
+        (pick(m_exp, "C", spot * 1.02), 1),
+        (pick(b_exp, "P", spot * 0.98), 1),
+    ]
+    res = evaluate_candidate(
+        "Parity Fixture", "milp", legs, spot, curve, hold_days=hold_days, spot_vol_beta=beta, rv_iv_ratio=rv_iv_ratio
+    )
+    assert res is not None
+    return res
 from backend.paper_db import PaperTradeDB
 from backend.pricing import (
     ET,
@@ -93,13 +110,9 @@ def test_arbitrage_free_parity_with_discrete_2_dollar_dividend():
         max_contract_err = max(max_contract_err, err)
         assert err < 0.05, f"Contract {c.symbol} T+0 parity error ${err:.4f} >= $0.05"
 
-    # Also verify no discovered multi-expiration structure has fake T+0 profit at spot
+    # Also verify no discovered multi-expiration MILP structure has fake T+0 profit at spot
     by_exp = group_by_exp(contracts)
-    cands = (
-        search_custom_3leg(by_exp, spot, curve, 3.0, -1.2, 0.0)
-        + search_triple_expiration(by_exp, spot, curve, 3.0, -1.2, 0.0)
-        + search_milp_structures(by_exp, spot, curve, 3.0, -1.2, 0.0)
-    )
+    cands = search_milp_structures(by_exp, spot, curve, 3.0, -1.2, 0.0, time_budget_sec=6.0)
     assert len(cands) > 0
     S_spot = np.array([spot])
     for cand in cands:
@@ -141,15 +154,11 @@ def test_zero_naked_legs_across_all_regimes_and_engines(regime: str):
     )
     by_exp = group_by_exp(contracts)
 
-    milp_cands = search_milp_structures(by_exp, spot, curve, hold_days=3.0, beta=-1.2, max_cap=0.0)
-    assert len(milp_cands) >= 2, f"MILP should discover defined-risk structures in {regime} regime"
-
-    all_cands = (
-        milp_cands
-        + search_custom_3leg(by_exp, spot, curve, 3.0, -1.2, 0.0)
-        + search_triple_expiration(by_exp, spot, curve, 3.0, -1.2, 0.0)
-        + search_flyagonal_flydagonal(by_exp, spot, curve, 3.0, -1.2, 0.0)
+    milp_cands = search_milp_structures(
+        by_exp, spot, curve, hold_days=3.0, beta=-1.2, max_cap=0.0, time_budget_sec=6.0
     )
+    assert len(milp_cands) >= 2, f"MILP should discover defined-risk structures in {regime} regime"
+    all_cands = milp_cands
 
     for cand in all_cands:
         legs = cand["_raw_legs"]
@@ -207,22 +216,14 @@ def test_naked_reverse_calendar_and_dividend_trap_caught_by_truth_audit():
     assert div_gate["status"] in ("FAIL", "WARN")
 
 
-def test_flydagonal_and_double_diagonal_accurate_labeling():
-    """
-    Verifies Section 1.3.3: 4-leg structures are labeled Double Diagonal while genuine
-    6-to-8 leg structures are generated and labeled Flydagonal.
-    """
+def test_milp_name_expiration_count_accurate_labeling():
+    """Verifies MILP labels match actual distinct expiration count in every returned structure."""
     spot, curve, contracts = generate_synthetic_chain("SPY", 704.0, 2.0, 35.0, "normal")
     by_exp = group_by_exp(contracts)
-    results = search_flyagonal_flydagonal(by_exp, spot, curve, 3.0, -1.2, 0.0)
+    results = search_milp_structures(by_exp, spot, curve, 3.0, -1.0, 0.0, time_budget_sec=6.0)
     assert len(results) > 0
-
     for r in results:
-        n_legs = len(r["legs"])
-        if "Double Diagonal" in r["name"]:
-            assert n_legs == 4
-        if "Flydagonal" in r["name"]:
-            assert n_legs >= 6, f"Flydagonal must have >= 6 non-overlapping legs, got {n_legs}"
+        assert f"MILP {r['num_exps']}-Exp" in r["name"]
 
 
 def test_paper_trade_sqlite_persistence_lifecycle(tmp_path: Path):
@@ -351,9 +352,7 @@ def test_client_typescript_vs_server_python_black76_parity():
         today_ref=date(2026, 12, 13),
     )
     by_exp = group_by_exp(contracts)
-    cands = search_triple_expiration(by_exp, spot, curve, 4.0, -1.2, 0.0)
-    assert len(cands) > 0
-    cand = cands[0]
+    cand = _sample_multi_exp_cand(by_exp, spot, curve, hold_days=4.0, beta=-1.2)
     raw_legs = cand["_raw_legs"]
 
     # Test across multiple price slices, time horizons, and per-leg IV shifts
@@ -562,25 +561,17 @@ def test_no_arbitrage_ev_and_winrate_under_zero_beta(regime: str):
     )
     by_exp = group_by_exp(contracts)
 
-    milp_cands = search_milp_structures(by_exp, spot, curve, hold_days=3.0, beta=0.0, max_cap=0.0)
-    three_leg_cands = search_custom_3leg(by_exp, spot, curve, hold_days=3.0, beta=0.0, max_cap=0.0)
+    milp_cands = search_milp_structures(
+        by_exp, spot, curve, hold_days=3.0, beta=0.0, max_cap=0.0, rv_iv_ratio=1.0, time_budget_sec=6.0
+    )
 
-    for cand in milp_cands + three_leg_cands:
+    for cand in milp_cands:
         assert cand["roc_ev"] <= 5.0, (
             f"Unrealistic arbitrage EV {cand['roc_ev']}% in 3d under beta=0 on {cand['name']}"
         )
         assert cand["pop"] < 99.9, (
             f"Unrealistic 100% win rate ({cand['pop']}%) under beta=0 on {cand['name']}"
         )
-
-    for cand in milp_cands:
-        assert cand["num_exps"] >= 2, (
-            f"MILP should discover genuine multi-exp (>=2) structures, got {cand['num_exps']} on {cand['name']}"
-        )
-        if "Ultra-Wide" in cand["name"] and len(by_exp) >= 3:
-            assert cand["num_exps"] == 3, (
-                f"MILP Ultra-Wide must span all 3 expirations, got {cand['num_exps']} on {cand['name']}"
-            )
         assert f"MILP {cand['num_exps']}-Exp" in cand["name"], (
             f"MILP label '{cand['name']}' does not match num_exps={cand['num_exps']}"
         )
@@ -769,9 +760,7 @@ def test_optionstrat_ghost_and_mode_t0_and_trading_hours_decay():
         symbol="SPY", spot=704.0, min_dte=2.0, max_dte=28.0, term_regime="normal", dividend_amount=0.0
     )
     by_exp = group_by_exp(contracts)
-    cands = search_custom_3leg(by_exp, spot, curve, 3.0, -1.0, 0.0)
-    assert len(cands) > 0
-    cand = cands[0]
+    cand = _sample_multi_exp_cand(by_exp, spot, curve, hold_days=3.0, beta=-1.0)
 
     ts_legs = [
         {
@@ -831,7 +820,8 @@ const baseParams = {{
 }};
 // Evaluate bundle directly centered around spot so an exact grid index hits spot
 const bGhost = computeFullPayoffBundle(d.legs, baseParams, d.spot - 20, d.spot + 20, 101);
-const ghostAtSpot = bGhost.constIvGhostPnl[50];
+const spotIdxG = bGhost.prices.findIndex((p) => Math.abs(p - d.spot) < 1e-4);
+const ghostAtSpot = bGhost.constIvGhostPnl[spotIdxG];
 
 const optStratBundle = computeFullPayoffBundle(
   d.legs,
@@ -840,7 +830,8 @@ const optStratBundle = computeFullPayoffBundle(
   d.spot + 20,
   101
 );
-const optStratAtSpot = optStratBundle.selectedPnl[50];
+const spotIdxO = optStratBundle.prices.findIndex((p) => Math.abs(p - d.spot) < 1e-4);
+const optStratAtSpot = optStratBundle.selectedPnl[spotIdxO];
 
 // Verify expiryPnl matches beta=0 at a non-spot price
 const expBeta0 = evaluatePositionAtPoint(d.legs, d.spot - 15, d.frontDte, baseParams, 0.0).pnl;
@@ -893,9 +884,7 @@ def test_golden_python_ts_parity_capital_greeks_and_zoom_invariance():
         today_ref=date(2026, 12, 13),
     )
     by_exp = group_by_exp(contracts)
-    cands = search_triple_expiration(by_exp, spot, curve, 3.0, -1.0, 0.0)
-    assert len(cands) > 0
-    raw_legs = cands[0]["_raw_legs"]
+    raw_legs = _sample_multi_exp_cand(by_exp, spot, curve, hold_days=3.0, beta=-1.0)["_raw_legs"]
 
     cap_py = compute_capital_breakdown(raw_legs, spot, curve)
     days_fwd = 2.0
@@ -1496,9 +1485,7 @@ def test_scenario_matrix_robust_intersection_and_quadrature_stability():
         symbol="SPY", spot=704.0, min_dte=3.0, max_dte=35.0, term_regime="normal", dividend_amount=0.0
     )
     by_exp = group_by_exp(contracts)
-    cands = search_triple_expiration(by_exp, spot, curve, 3.0, -1.0, 0.0, rv_iv_ratio=0.85)
-    assert len(cands) > 0
-    cand = cands[0]
+    cand = _sample_multi_exp_cand(by_exp, spot, curve, hold_days=3.0, beta=-1.0, rv_iv_ratio=0.85)
     raw_legs = cand["_raw_legs"]
 
     assert len(cand["scenarios"]) == 10
@@ -1570,55 +1557,38 @@ console.log(JSON.stringify(b));
 @pytest.mark.parametrize("regime", ["normal", "backwardation"])
 def test_phase3_pass_invariants_zero_duplicates_and_strict_neutrality(regime: str):
     """
-    Phase 3 Acceptance 1:
-      On clean contango & backwardated fixtures, 100% of PASS / QUALIFIED results (and all
-      returned neutral results) have PnL(S0) > 0, |net_delta| <= 8.0 (<= 5.0 for MILP/Flyagonal/
-      Zero-Vega), zero duplicate (symbol, qty) signatures, and non-zero symmetric_atm_buffer_pct
-      (with >= 2.0% on all QUALIFIED results).
+    Phase 3 Acceptance 1 (MILP-only):
+      On clean contango & backwardated fixtures, 100% of QUALIFIED results have PnL(S0) > 0,
+      |net_delta| <= 10.0, zero duplicate (symbol, qty) signatures, green_sigma_sym >= 1.0,
+      and Truth Audit PASS.
     """
     spot, curve, contracts = generate_synthetic_chain(
         symbol="SPY", spot=704.0, min_dte=1.0, max_dte=56.0, term_regime=regime, dividend_amount=0.0
     )
     by_exp = group_by_exp(contracts)
 
-    # Check individual custom_3leg canonical dedup + neutrality
-    c3 = search_custom_3leg(by_exp, spot, curve, hold_days=3.0, beta=-1.0, max_cap=0.0, rv_iv_ratio=0.85)
-    c3_sigs = [canonical_legs_signature(r["legs"]) for r in c3]
-    assert len(c3_sigs) == len(set(c3_sigs)), "search_custom_3leg returned duplicate (symbol, qty) legs"
-    for r in c3:
-        assert r["pnl_atm"] > 0.0
-        assert abs(r["net_delta"]) <= 8.0 + 1e-6
-        assert r["symmetric_atm_buffer_pct"] > 0.0
-
-    # Check full unified discovery pipeline
     cands, stats = run_discovery_scan(
-        by_exp=by_exp, spot=spot, curve=curve, hold_days=3.0, beta=-1.0, max_cap=0.0, rv_iv_ratio=0.85
+        by_exp=by_exp, spot=spot, curve=curve, hold_days=3.0, beta=-1.0, max_cap=0.0, rv_iv_ratio=0.85, time_budget_sec=8.0
     )
     assert len(cands) > 0
     sigs = [canonical_legs_signature(r["legs"]) for r in cands]
     assert len(sigs) == len(set(sigs)), f"Duplicate signatures returned in {regime} discovery scan"
 
-    strict_5_families = {"milp", "flyagonal", "zero_vega_convexity"}
     for r in cands:
         assert r["pnl_atm"] > 0.0
-        d_lim = 5.0 if r["family"] in strict_5_families else 8.0
-        assert abs(r["net_delta"]) <= d_lim + 1e-6
+        assert abs(r["net_delta"]) <= 10.0 + 1e-6
         assert r["symmetric_atm_buffer_pct"] > 0.0
-        if r["audit"]["overall"] == "PASS":
-            assert r["pnl_atm"] > 0.0
-            assert abs(r["net_delta"]) <= d_lim + 1e-6
-            assert r["symmetric_atm_buffer_pct"] > 0.0
         if r["eligibility"] == "QUALIFIED":
             assert r["audit"]["overall"] == "PASS"
-            assert r["symmetric_atm_buffer_pct"] >= 2.0 - 1e-6
+            assert r["green_sigma_sym"] >= 1.0 - 1e-6
     assert stats["expirations_loaded"] == len(by_exp)
 
 
 def test_phase3_milp_central_atm_positive_multi_window_and_diagnostics():
     """
     Phase 3 Acceptance 2:
-      Multi-window MILP covers multiple front-DTE windows, allows max_leg_qty up to 3, enforces
-      |net_delta| <= 5.0 & positive central ATM PnL(S0) > 0, and emits full solver diagnostics.
+      Multi-window MILP covers multiple DTE windows, allows max_leg_qty up to 3, enforces
+      |net_delta| <= 10.0 & positive ATM PnL(S0) > 0, and emits full solver diagnostics.
     """
     spot, curve, contracts = generate_synthetic_chain(
         symbol="SPY", spot=704.0, min_dte=2.0, max_dte=60.0, term_regime="backwardation", dividend_amount=0.0
@@ -1635,93 +1605,43 @@ def test_phase3_milp_central_atm_positive_multi_window_and_diagnostics():
         rv_iv_ratio=0.85,
         max_leg_qty=3,
         diagnostics=diag,
+        time_budget_sec=8.0,
     )
     assert len(milp_cands) >= 2
     assert len(diag["milp_status"]) >= 2
     windows_seen = {m["window"] for m in diag["milp_status"]}
-    assert len(windows_seen) >= 2, f"Expected multiple front-DTE windows, got {windows_seen}"
+    assert len(windows_seen) >= 2, f"Expected multiple DTE windows, got {windows_seen}"
     for m in diag["milp_status"]:
         assert m["status"] in ("OPTIMAL", "TIME_LIMIT", "INFEASIBLE", "OTHER")
-        assert isinstance(m["hit_time_limit"], bool)
         assert "mip_gap" in m
 
     for r in milp_cands:
         assert r["pnl_atm"] > 0.0
-        assert abs(r["net_delta"]) <= 5.0 + 1e-6
+        assert abs(r["net_delta"]) <= 10.0 + 1e-6
         is_def, _ = verify_cumulative_defined_risk(r["_raw_legs"])
         assert is_def
 
 
-def test_phase3_zero_vega_convexity_and_beam_perturbation_discovery():
-    """
-    Phase 3 Acceptance 3:
-      Dedicated Zero-Vega / Positive-Vomma generator produces neutral (|net_delta| <= 5.0),
-      positive-Volga, positive-ATM defined-risk structures; beam search evaluates unseen neighbors
-      and only accepts strict improvements without duplicates.
-    """
-    spot, curve, contracts = generate_synthetic_chain(
-        symbol="SPY", spot=704.0, min_dte=2.0, max_dte=56.0, term_regime="backwardation", dividend_amount=0.0
-    )
-    by_exp = group_by_exp(contracts)
-    diag = new_search_diagnostics(expirations_loaded=len(by_exp))
-    zv_cands = search_zero_vega_convexity(
-        by_exp, spot, curve, hold_days=3.0, beta=-1.0, max_cap=0.0, rv_iv_ratio=0.85, diagnostics=diag
-    )
-    assert len(zv_cands) >= 3
-    assert any(r["net_volga"] > 0.0 for r in zv_cands)
-    for r in zv_cands:
-        assert abs(r["net_delta"]) <= 5.0 + 1e-6
-        assert r["pnl_atm"] > 0.0
-        is_def, _ = verify_cumulative_defined_risk(r["_raw_legs"])
-        assert is_def
-
-    existing_sigs = {canonical_legs_signature(r["legs"]) for r in zv_cands}
-    beam_hits = run_local_perturbation_beam_search(
-        seeds=zv_cands[:4],
-        by_exp=by_exp,
-        spot=spot,
-        curve=curve,
-        hold_days=3.0,
-        beta=-1.0,
-        max_cap=0.0,
-        rv_iv_ratio=0.85,
-        existing_sigs=existing_sigs,
-        diagnostics=diag,
-    )
-    assert diag["perturbation_stats"]["evaluated"] > 0
-    for bh in beam_hits:
-        sig = canonical_legs_signature(bh["legs"])
-        assert sig not in existing_sigs
-        assert bh["pnl_atm"] > 0.0
-        assert abs(bh["net_delta"]) <= 5.0 + 1e-6
-
-
-def test_phase3_constraint_first_five_rank_modes_and_pareto_front():
+def test_phase3_constraint_first_rank_modes_and_pareto_front():
     """
     Phase 3 Acceptance 4:
-      All 5 ranking modes preserve strict constraint-first tier ordering (QUALIFIED > WARN > REJECTED),
-      reorder candidates according to their respective objective within each tier, and correctly identify
-      the non-dominated 4-objective Pareto front inside QUALIFIED.
+      All 3 MILP ranking modes preserve strict constraint-first tier ordering (QUALIFIED > WARN > REJECTED),
+      reorder candidates according to their respective objective within each tier, and identify the Pareto front.
     """
     spot, curve, contracts = generate_synthetic_chain(
         symbol="SPY", spot=704.0, min_dte=2.0, max_dte=56.0, term_regime="backwardation", dividend_amount=0.0
     )
     by_exp = group_by_exp(contracts)
     cands, _ = run_discovery_scan(
-        by_exp=by_exp, spot=spot, curve=curve, hold_days=3.0, beta=-1.0, rv_iv_ratio=0.85
+        by_exp=by_exp, spot=spot, curve=curve, hold_days=3.0, beta=-1.0, rv_iv_ratio=0.85, time_budget_sec=8.0
     )
-    assert len(cands) >= 6
+    assert len(cands) >= 4
 
     tier_map = {"QUALIFIED": 0, "WARN": 1, "REJECTED": 2}
-    for mode in ("balanced", "robust_buffer", "expectancy", "iv_robust", "long_vol_convexity"):
+    for mode in ("balanced", "buffer", "expectancy"):
         ranked = rank_candidates(cands, sort_mode=mode)
         tiers = [tier_map[r["eligibility"]] for r in ranked]
         assert tiers == sorted(tiers), f"Constraint-first ordering violated in mode={mode}: {tiers}"
-
-    r_rob = rank_candidates(cands, sort_mode="robust_buffer")
-    qual_rob = [r for r in r_rob if r["eligibility"] == "QUALIFIED"]
-    if len(qual_rob) >= 2:
-        assert qual_rob[0]["robust_atm_buffer_pct"] >= qual_rob[-1]["robust_atm_buffer_pct"]
 
     r_ev = rank_candidates(cands, sort_mode="expectancy")
     qual_ev = [r for r in r_ev if r["eligibility"] == "QUALIFIED"]
@@ -1730,7 +1650,6 @@ def test_phase3_constraint_first_five_rank_modes_and_pareto_front():
         evc_last = qual_ev[-1]["physical_ev"] / max(qual_ev[-1]["capital"], 50.0)
         assert evc0 >= evc_last - 1e-9
 
-    # Verify non-dominance of Pareto front flags
     mark_pareto_front(cands)
     paretos = [r for r in cands if r.get("pareto_optimal")]
     assert len(paretos) >= 1
@@ -1742,9 +1661,7 @@ def test_phase3_constraint_first_five_rank_modes_and_pareto_front():
 def test_phase3_scan_api_coverage_stats_and_rejection_reasons():
     """
     Phase 3 Acceptance 5:
-      POST /api/scan returns HTTP 200 with full search coverage statistics
-      (expirations_loaded, candidates_evaluated, milp_status, rejected_by_reason, search_coverage)
-      and Phase 3 candidate fields across ranking modes.
+      POST /api/scan returns HTTP 200 with full MILP search coverage statistics and candidate fields.
     """
     from fastapi.testclient import TestClient
     from backend.main import app
@@ -1761,7 +1678,6 @@ def test_phase3_scan_api_coverage_stats_and_rejection_reasons():
             "min_dte": 2.0,
             "max_dte": 56.0,
             "hold_days": 3.0,
-            "mode": "all",
             "rank_mode": "expectancy",
             "rv_iv_ratio": 0.85,
         },
@@ -1773,7 +1689,6 @@ def test_phase3_scan_api_coverage_stats_and_rejection_reasons():
     assert data["candidates_evaluated"] >= len(data["candidates"]) > 0
     assert isinstance(data["milp_status"], list) and len(data["milp_status"]) >= 2
     assert isinstance(data["rejected_by_reason"], dict)
-    assert "red_atm_core" in data["rejected_by_reason"]
     assert "search_coverage" in data
     cov = data["search_coverage"]
     assert cov["expirations_loaded"] == data["expirations_loaded"]
@@ -1784,17 +1699,15 @@ def test_phase3_scan_api_coverage_stats_and_rejection_reasons():
         assert isinstance(c["pareto_optimal"], bool)
         assert isinstance(c["rejection_reasons"], list)
         assert c["pnl_atm"] > 0.0
+        assert "green_sigma_sym" in c
+        assert "beta0_green_sigma_sym" in c
 
 
 def test_honest_ev_no_beta_mirage_and_exact_sidebar_lab_parity():
     """
-    Regression test for math parity & honest expectancy fixes:
-      1. On an arbitrage-free flat chain at RV/IV = 1.00 with spot_vol_beta = -1.0,
-         physical_ev and fair_ev_rn must NOT fabricate large positive EV from beta-vanna.
-      2. On symmetric OTM Double Diagonals (equidistant strikes from spot), Python and TS
-         resolve the exact same front-exp ATM sigma_ref, agree on fair_ev_rn, physical_ev,
-         pnl_atm, and audit.overall within $0.05, and agree under tradingHoursOnly=True.
-      3. Beam search never mislabels a 3-expiration structure as 'Double Diagonal'.
+    Regression test for math parity & honest expectancy:
+      1. On an arbitrage-free flat chain at RV/IV = 1.00, fair_ev_rn must NOT fabricate large positive EV.
+      2. Sidebar (Python) -> Payoff Lab (TS) parity within $0.05 including tradingHoursOnly=True.
     """
     spot, curve, contracts = generate_synthetic_chain(
         symbol="SPY", spot=704.0, min_dte=1.0, max_dte=45.0, term_regime="flat", dividend_amount=0.0
@@ -1807,23 +1720,22 @@ def test_honest_ev_no_beta_mirage_and_exact_sidebar_lab_parity():
         hold_days=3.0,
         beta=-1.0,
         max_cap=0.0,
-        mode="all",
         rv_iv_ratio=1.0,
+        time_budget_sec=8.0,
     )
     assert len(cands) > 0
 
     for c in cands:
-        assert c["fair_ev_rn"] <= 1.50, f"Unrealistic positive fair_ev_rn={c['fair_ev_rn']} on {c['name']}"
-        if c["num_exps"] >= 3:
-            assert "Double Diagonal" not in c["name"], f"3-exp structure mislabeled: {c['name']}"
+        assert (c["fair_ev_rn"] / max(c["capital"], 50.0)) * 100.0 <= 0.50, (
+            f"Unrealistic positive fair_ev_rn={c['fair_ev_rn']} on {c['name']}"
+        )
 
-    # At beta=0 and RV/IV=1.00, physical_ev == fair_ev_rn <= 1.50 (no free alpha)
     cands_b0, _ = run_discovery_scan(
-        by_exp=by_exp, spot=spot, curve=curve, hold_days=3.0, beta=0.0, max_cap=0.0, mode="custom_3leg", rv_iv_ratio=1.0
+        by_exp=by_exp, spot=spot, curve=curve, hold_days=3.0, beta=0.0, max_cap=0.0, rv_iv_ratio=1.0, time_budget_sec=6.0
     )
     for c in cands_b0:
         assert abs(c["physical_ev"] - c["fair_ev_rn"]) < 0.05
-        assert c["physical_ev"] <= 1.50
+        assert c["roc_ev"] <= 0.50
 
     # Verify exact Sidebar (Python) -> Payoff Lab (TS) parity including equidistant OTM legs & tradingHoursOnly
     root_dir = Path(__file__).resolve().parent.parent.parent

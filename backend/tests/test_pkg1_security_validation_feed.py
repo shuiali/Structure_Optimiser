@@ -80,7 +80,7 @@ def test_f02_strict_request_validation_rejects_malformed_inputs(tmp_path: Path, 
     # ScanRequest invalid cases
     bad_scans = [
         {"symbol": "SPY", "source": "bogus_source"},
-        {"symbol": "SPY", "mode": "unknown_mode"},
+        {"symbol": "SPY", "min_band_sigma": -1.0},
         {"symbol": "SPY", "rank_mode": "not_a_rank"},
         {"symbol": "SPY", "term_regime": "weird"},
         {"symbol": "SPY", "min_dte": 30.0, "max_dte": 10.0},

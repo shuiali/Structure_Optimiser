@@ -11,31 +11,23 @@ import {
   defaultSpotVolBeta,
 } from '../math/black76';
 
-export type RankMode =
-  | 'balanced'
-  | 'robust_buffer'
-  | 'expectancy'
-  | 'iv_robust'
-  | 'long_vol_convexity';
+export type RankMode = 'balanced' | 'buffer' | 'expectancy';
 
 export interface MilpSolverRunStatus {
   window: string;
-  profile: string;
+  sigma: number;
+  objective: string;
   status: string;
-  status_code: number;
   mip_gap: number | null;
-  hit_time_limit: boolean;
   solve_ms: number;
-  found_feasible: boolean;
   accepted?: boolean;
-  is_surrogate_relaxation?: boolean;
 }
 
 export interface SearchCoverageStats {
   expirations_loaded: number;
+  windows?: { window: string; pool: number; eval_days: number }[];
   candidates_generated: number;
   candidates_evaluated: number;
-  pruned_counts: Record<string, number>;
   rejected_by_reason: Record<string, number>;
   milp_status: MilpSolverRunStatus[];
   milp_summary: {
@@ -44,18 +36,11 @@ export interface SearchCoverageStats {
     time_limit: number;
     infeasible: number;
     accepted?: number;
-    rejected_gap?: number;
-    is_surrogate_relaxation?: boolean;
     max_mip_gap: number | null;
     hit_time_limit: boolean;
+    budget_exhausted?: boolean;
   };
-  perturbation_stats: {
-    seeds: number;
-    seeds_visited?: number;
-    per_seed_evaluated?: Record<string, number>;
-    evaluated: number;
-    accepted: number;
-  };
+  band_feasibility?: Record<string, { solves: number; feasible: number }>;
   eligibility_counts: {
     qualified: number;
     warn: number;
@@ -124,6 +109,12 @@ export interface DiscoveredCandidate {
   upside_buffer_pct?: number;
   symmetric_atm_buffer_pct?: number;
   robust_atm_buffer_pct?: number;
+  sd_move_pct?: number;
+  green_sigma_down?: number;
+  green_sigma_up?: number;
+  green_sigma_sym?: number;
+  beta0_green_sigma_sym?: number;
+  rolling_green?: { hold_frac: number; days: number; sd_pct: number; green_sigma_sym: number }[];
   lower_trigger: number | null;
   upper_trigger: number | null;
   iv_shock_span: number;
@@ -308,7 +299,7 @@ export interface AppState {
   maxDte: number;
   holdDays: number;
   maxCapital: number;
-  mode: 'all' | 'custom_3leg' | 'triple_exp' | 'flyagonal' | 'zero_vega_convexity' | 'milp';
+  minBandSigma: number;
   rankMode: RankMode;
 
   // Loaded market surface
@@ -412,7 +403,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   maxDte: 45,
   holdDays: 3,
   maxCapital: 0,
-  mode: 'all',
+  minBandSigma: 1.0,
   rankMode: 'balanced',
 
   isScanning: false,
@@ -443,12 +434,12 @@ export const useAppStore = create<AppState>((set, get) => ({
   betaUserOverridden: false,
   termTiltPct: 0.0,
   useRealisticSlippage: true,
-  rvIvRatio: 1.0,
+  rvIvRatio: 0.9,
   robustPolicy: 'iv_robust',
 
   chartMode: 'pnl_dollar',
   pricingMode: 'realistic',
-  applyBetaAtExpiry: false,
+  applyBetaAtExpiry: true,
   showT0Curve: true,
   showExpiryCurve: true,
   showConstIvGhost: false,
@@ -508,10 +499,9 @@ export const useAppStore = create<AppState>((set, get) => ({
           max_dte: s.maxDte,
           hold_days: s.holdDays,
           max_capital: s.maxCapital,
+          min_band_sigma: s.minBandSigma,
           spot_vol_beta: s.betaUserOverridden ? s.spotVolBeta : null,
-          mode: s.mode,
           rank_mode: s.rankMode,
-          balance_wvega: true,
           allow_fallback: !s.liveOnly,
           live_only: s.liveOnly,
           rv_iv_ratio: s.rvIvRatio,

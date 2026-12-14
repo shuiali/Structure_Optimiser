@@ -156,7 +156,7 @@ export const TimeAndVolControls: React.FC<Props> = ({ frontDte }) => {
 
         {pricingMode === 'optionstrat' && (
           <span className="px-1.5 py-0.5 rounded bg-purple-500/20 border border-purple-500/40 text-purple-300 text-[10px] font-mono shrink-0">
-            OptionStrat (Mid / β=0)
+            Flat IV (Mid / β=0)
           </span>
         )}
       </div>

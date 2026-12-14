@@ -1,10 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Eye, Focus, Maximize2, RotateCcw } from 'lucide-react';
+import { Focus, Maximize2, RotateCcw } from 'lucide-react';
 import {
   ActiveLeg,
   CurveBundle,
   EvalParams,
-  evaluateOptionStratReference,
   evaluatePositionAtPoint,
   lognormalPdfAtPrice,
   lognormalQuantilePrice,
@@ -26,8 +25,7 @@ const SUB_TABS: { id: ChartSubMode; label: string }[] = [
   { id: 'gamma', label: 'Gamma (Γ)' },
   { id: 'theta', label: 'Theta (Θ)' },
   { id: 'vega', label: 'Vega (ν)' },
-  { id: 'wvega', label: 'W-Vega' },
-  { id: 'heatmap', label: 'Heatmap Matrix' },
+  { id: 'heatmap', label: 'Heatmap' },
 ];
 
 export const PayoffChartCanvas: React.FC<Props> = ({
@@ -39,10 +37,8 @@ export const PayoffChartCanvas: React.FC<Props> = ({
   const {
     chartMode,
     pricingMode,
-    applyBetaAtExpiry,
     showT0Curve,
     showExpiryCurve,
-    showConstIvGhost,
     zoomMinPrice,
     zoomMaxPrice,
     setField,
@@ -153,9 +149,7 @@ export const PayoffChartCanvas: React.FC<Props> = ({
     }
   }, [bundle, chartMode]);
 
-  const isExpiryBetaZero =
-    pricingMode === 'realistic' && !applyBetaAtExpiry && Math.abs(evalParams.spotVolBeta) > 0.01;
-  const expiryLabel = isExpiryBetaZero ? 'Front Exp (β=0)' : 'Front Exp';
+  const expiryLabel = 'Front Exp';
 
   // Live-derived hover evaluation so scrubbing time/IV/mode keeps crosshair locked onto curve
   const hoverInfo = useMemo(() => {
@@ -168,14 +162,12 @@ export const PayoffChartCanvas: React.FC<Props> = ({
         : null;
     const t0 = evaluatePositionAtPoint(activeLegs, hoverCursor.price, 0.0, evalParams);
     const exp = evaluatePositionAtPoint(activeLegs, hoverCursor.price, frontDte, evalParams);
-    const ghost = evaluateOptionStratReference(activeLegs, hoverCursor.price, clampedDays, evalParams);
     return {
       xPx: hoverCursor.xPx,
       yPx: hoverCursor.yPx,
       price: hoverCursor.price,
       t0Pnl: t0.pnl,
       expPnl: exp.pnl,
-      ghostPnl: ghost.pnl,
       point: pt,
     };
   }, [hoverCursor, activeLegs, evalParams, frontDte, bundle.capital]);
@@ -264,14 +256,16 @@ export const PayoffChartCanvas: React.FC<Props> = ({
     const hasFiniteCap = bundle.capital !== null && bundle.capital > 0;
     const cap = hasFiniteCap ? Math.max(bundle.capital as number, 50) : null;
     const spot = evalParams.spot;
-    const sd1 = Math.max(bundle.sd1Move, spot * 0.005);
     const isPnlMode = chartMode === 'pnl_dollar' || chartMode === 'pnl_roc';
 
-    // Determine Y domain across VISIBLE series (optionally focused on +-2.5 SD core tent)
+    // Anchor Y-axis domain across the full time-evolution envelope [t0, selected, expiry]
+    // and anchor core tent width to frontDte so scrubbing the time slider NEVER jumps the frame.
     let minY = Infinity;
     let maxY = -Infinity;
-    const coreLo = Math.max(minX, spot - Math.max(2.5 * sd1, spot * 0.03));
-    const coreHi = Math.min(maxX, spot + Math.max(2.5 * sd1, spot * 0.03));
+    const sigmaFrame = Math.max(bundle.sigmaPhys || 0.2, 0.08);
+    const sd1Front = Math.max(spot * sigmaFrame * Math.sqrt(Math.max(frontDte, 0.5) / 365.0), spot * 0.008);
+    const coreLo = Math.max(minX, spot - Math.max(2.5 * sd1Front, spot * 0.03));
+    const coreHi = Math.min(maxX, spot + Math.max(2.5 * sd1Front, spot * 0.03));
 
     const pushRange = (arr: number[], scale: number = 1, coreOnly: boolean = false) => {
       for (let i = 0; i < arr.length; i++) {
@@ -287,9 +281,8 @@ export const PayoffChartCanvas: React.FC<Props> = ({
     pushRange(activeSeries.y, 1.0, useCore);
     if (isPnlMode) {
       const s = chartMode === 'pnl_roc' ? (cap !== null ? 100.0 / cap : Number.NaN) : 1.0;
-      if (showT0Curve) pushRange(bundle.t0Pnl, s, useCore);
-      if (showExpiryCurve) pushRange(bundle.expiryPnl, s, useCore);
-      if (showConstIvGhost) pushRange(bundle.constIvGhostPnl, s, useCore);
+      pushRange(bundle.t0Pnl, s, useCore);
+      pushRange(bundle.expiryPnl, s, useCore);
     }
 
     if (!Number.isFinite(minY) || !Number.isFinite(maxY)) {
@@ -386,16 +379,45 @@ export const PayoffChartCanvas: React.FC<Props> = ({
       }
     }
 
-    // 2. +-1 SD lognormal vertical band & bottom lognormal probability density curve (matching POP/EV)
+    // 2. Rolling ±1σ and ±2σ lognormal vertical bands + bottom lognormal PDF (rolls live with time slider)
     const sigmaPdf = Math.max(bundle.sigmaPhys || 0.2, 1e-4);
     const tPdf = Math.max(bundle.evalTimeYears || 0.05 / 365.0, 1e-6);
     const driftPdf = Number.isFinite(bundle.rnDrift) ? bundle.rnDrift : 0.0;
+    const lo2SdPrice = lognormalQuantilePrice(spot, sigmaPdf, tPdf, driftPdf, -2);
+    const hi2SdPrice = lognormalQuantilePrice(spot, sigmaPdf, tPdf, driftPdf, 2);
     const lo1SdPrice = lognormalQuantilePrice(spot, sigmaPdf, tPdf, driftPdf, -1);
     const hi1SdPrice = lognormalQuantilePrice(spot, sigmaPdf, tPdf, driftPdf, 1);
+
+    const x2L = xToPx(lo2SdPrice);
+    const x2R = xToPx(hi2SdPrice);
+    ctx.fillStyle = 'rgba(148, 163, 184, 0.025)';
+    ctx.fillRect(x2L, pad.top, x2R - x2L, plotH);
+
     const x1L = xToPx(lo1SdPrice);
     const x1R = xToPx(hi1SdPrice);
-    ctx.fillStyle = 'rgba(148, 163, 184, 0.035)';
+    ctx.fillStyle = 'rgba(34, 211, 238, 0.055)';
     ctx.fillRect(x1L, pad.top, x1R - x1L, plotH);
+
+    // Crisp vertical rolling ±1σ (cyan) and ±2σ (slate) guide lines
+    for (const [qPrice, color, dash] of [
+      [lo2SdPrice, 'rgba(148, 163, 184, 0.30)', [3, 4]],
+      [hi2SdPrice, 'rgba(148, 163, 184, 0.30)', [3, 4]],
+      [lo1SdPrice, 'rgba(34, 211, 238, 0.42)', [4, 4]],
+      [hi1SdPrice, 'rgba(34, 211, 238, 0.42)', [4, 4]],
+    ] as [number, string, number[]][]) {
+      const gx = xToPx(qPrice);
+      if (gx > pad.left + 2 && gx < pad.left + plotW - 2) {
+        ctx.save();
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1;
+        ctx.setLineDash(dash);
+        ctx.beginPath();
+        ctx.moveTo(gx, pad.top);
+        ctx.lineTo(gx, pad.top + plotH);
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
 
     const bellMaxH = Math.min(54, plotH * 0.22);
     const modePrice = Math.max(
@@ -560,9 +582,6 @@ export const PayoffChartCanvas: React.FC<Props> = ({
       if (showExpiryCurve) {
         drawLine(bundle.expiryPnl, s, '#94a3b8', 1.4, [5, 4]);
       }
-      if (showConstIvGhost) {
-        drawLine(bundle.constIvGhostPnl, s, '#c084fc', 1.5, [2, 3]);
-      }
       if (showT0Curve) {
         drawLine(bundle.t0Pnl, s, '#22d3ee', 1.75, []);
       }
@@ -702,8 +721,6 @@ export const PayoffChartCanvas: React.FC<Props> = ({
     if (isPnlMode) {
       if (showT0Curve) legendItems.push({ label: 'T+0 Now', color: '#22d3ee', dash: [] });
       if (showExpiryCurve) legendItems.push({ label: expiryLabel, color: '#94a3b8', dash: [4, 3] });
-      if (showConstIvGhost)
-        legendItems.push({ label: 'OptionStrat Ghost', color: '#c084fc', dash: [2, 2] });
     }
     ctx.font = '500 9.5px "JetBrains Mono", monospace';
     let lx = pad.left + 8;
@@ -725,6 +742,54 @@ export const PayoffChartCanvas: React.FC<Props> = ({
       ctx.textBaseline = 'middle';
       ctx.fillText(item.label, lx + 16, ly);
       lx += itemW;
+    }
+
+    // 10b. Live Rolling Green-Sigma Band Pill (top-right inside plot)
+    if (isPnlMode) {
+      const gSym = bundle.greenSigmaSym;
+      const gDn = bundle.greenSigmaDown;
+      const gUp = bundle.greenSigmaUp;
+      const badgeTxt =
+        gSym > 0
+          ? `Green Band ±${gSym.toFixed(2)}σ (-${gDn.toFixed(1)}σ/+${gUp.toFixed(1)}σ)${
+              gSym >= 2.0 ? ' ✓±2σ' : gSym >= 1.0 ? ' ✓±1σ' : ''
+            }`
+          : 'ATM Core Red (0.00σ)';
+      ctx.font = '600 10px "JetBrains Mono", monospace';
+      const bw = ctx.measureText(badgeTxt).width + 14;
+      const bx = pad.left + plotW - bw - 8;
+      const by = pad.top + 4;
+      if (bx > lx + 8) {
+        const bgCol =
+          gSym >= 2.0
+            ? 'rgba(34, 211, 238, 0.16)'
+            : gSym >= 1.0
+              ? 'rgba(16, 185, 129, 0.16)'
+              : gSym > 0
+                ? 'rgba(245, 158, 11, 0.15)'
+                : 'rgba(244, 63, 94, 0.16)';
+        const bdCol =
+          gSym >= 2.0
+            ? 'rgba(34, 211, 238, 0.55)'
+            : gSym >= 1.0
+              ? 'rgba(16, 185, 129, 0.55)'
+              : gSym > 0
+                ? 'rgba(245, 158, 11, 0.5)'
+                : 'rgba(244, 63, 94, 0.55)';
+        const txCol =
+          gSym >= 2.0 ? '#67e8f9' : gSym >= 1.0 ? '#34d399' : gSym > 0 ? '#fcd34d' : '#fda4af';
+        ctx.fillStyle = bgCol;
+        ctx.strokeStyle = bdCol;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.roundRect(bx, by, bw, 18, 4);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = txCol;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(badgeTxt, bx + bw / 2, by + 9);
+      }
     }
 
     // 11. Crosshair cursor lines & active dot (always locked onto curve)
@@ -819,7 +884,6 @@ export const PayoffChartCanvas: React.FC<Props> = ({
     activeLegs,
     showT0Curve,
     showExpiryCurve,
-    showConstIvGhost,
     yZoomMult,
     yFocusCore,
     hoverInfo,
@@ -1050,14 +1114,14 @@ export const PayoffChartCanvas: React.FC<Props> = ({
                   <button
                     type="button"
                     onClick={() => setField('pricingMode', 'optionstrat')}
-                    title="OptionStrat (Mid / Const-IV)"
+                    title="Flat-IV Reference (Mid fills, β = 0, constant IV)"
                     className={`px-1.5 py-0.5 rounded font-medium cursor-pointer ${
                       pricingMode === 'optionstrat'
                         ? 'bg-purple-500/25 text-purple-300'
                         : 'text-[#94a3b8] hover:text-[#f8fafc]'
                     }`}
                   >
-                    OptionStrat
+                    Flat IV (β=0)
                   </button>
                 </div>
                 <button
@@ -1083,31 +1147,6 @@ export const PayoffChartCanvas: React.FC<Props> = ({
                 >
                   <span className="w-2 h-0.5 border-t border-dashed border-slate-300 inline-block" />
                   <span>{expiryLabel}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setField('applyBetaAtExpiry', !applyBetaAtExpiry)}
-                  title="Apply Spot-Vol β to Front Expiry tent (off by default to match OptionStrat expiration tent)"
-                  className={`px-1.5 py-0.5 rounded border cursor-pointer font-mono ${
-                    applyBetaAtExpiry
-                      ? 'border-amber-500/40 bg-amber-500/15 text-amber-300'
-                      : 'border-[#1e293b] text-[#94a3b8] hover:text-[#f8fafc]'
-                  }`}
-                >
-                  Exp β
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setField('showConstIvGhost', !showConstIvGhost)}
-                  title="Pure OptionStrat Reference (Mid fills, β = 0, no forward-variance scaling, zero slippage)"
-                  className={`px-1.5 py-0.5 rounded border flex items-center gap-1 cursor-pointer ${
-                    showConstIvGhost
-                      ? 'border-purple-500/50 bg-purple-500/15 text-purple-300'
-                      : 'border-[#1e293b] text-[#94a3b8] hover:text-[#f8fafc]'
-                  }`}
-                >
-                  <Eye className="w-3 h-3" aria-hidden="true" />
-                  <span>OptionStrat Ghost</span>
                 </button>
                 <button
                   type="button"
@@ -1264,16 +1303,6 @@ export const PayoffChartCanvas: React.FC<Props> = ({
                 <span className="text-right text-slate-200">
                   {hoverInfo.expPnl >= 0 ? '+' : '-'}${Math.abs(hoverInfo.expPnl).toFixed(2)}
                 </span>
-
-                {showConstIvGhost && (
-                  <>
-                    <span className="text-purple-300 font-sans">OptionStrat Ghost:</span>
-                    <span className="text-right text-purple-300">
-                      {hoverInfo.ghostPnl >= 0 ? '+' : '-'}$
-                      {Math.abs(hoverInfo.ghostPnl).toFixed(2)}
-                    </span>
-                  </>
-                )}
               </div>
 
               <div className="border-t border-[#1e293b] pt-1 grid grid-cols-7 gap-0.5 text-center">
