@@ -157,7 +157,7 @@ class ScanRequest(_StrictModel):
     min_dte: float = Field(default=3.0, ge=0.0, le=1_825.0)
     max_dte: float = Field(default=45.0, ge=0.0, le=1_825.0)
     max_capital: float = Field(default=0.0, ge=0.0, le=100_000_000.0)
-    hold_days: float = Field(default=0.0, ge=0.0, le=1_825.0)  # 0 = Auto Peak-Tent horizon
+    hold_days: Optional[float] = Field(default=0.0, ge=0.0, le=1_825.0)  # 0 or None = Auto Peak-Tent horizon
     spot_vol_beta: Optional[float] = Field(default=None, ge=-10.0, le=10.0)
     rank_mode: Literal["balanced", "buffer", "expectancy"] = "balanced"
     max_leg_qty: int = Field(default=2, ge=1, le=10)
@@ -417,7 +417,7 @@ async def api_scan(req: ScanRequest) -> dict:
     by_exp = group_by_exp(contracts)
     beta = req.spot_vol_beta if req.spot_vol_beta is not None else default_spot_vol_beta(sym)
     rv_iv = req.rv_iv_ratio if req.rv_iv_ratio is not None else default_rv_iv_ratio(sym)
-    hold_arg = req.hold_days if req.hold_days > 0.0 else None
+    hold_arg = float(req.hold_days) if (req.hold_days is not None and req.hold_days > 0.0) else None
 
     # Offload CPU-bound Stage-1/Stage-2 discovery & MILP solves so event loop stays responsive
     ranked, coverage_stats = await asyncio.to_thread(

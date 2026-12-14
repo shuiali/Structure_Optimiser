@@ -500,33 +500,44 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     set({ isScanning: true, scanError: null, isPlayingTimeLapse: false });
     try {
+      const cleanSym = s.symbol.trim().toUpperCase() || 'SPY';
+      const divNum = Number(s.dividendAmount);
       const divParsed =
-        s.dividendAmount.trim() !== '' && !Number.isNaN(Number(s.dividendAmount))
-          ? Number(s.dividendAmount)
+        s.dividendAmount.trim() !== '' && Number.isFinite(divNum) && divNum >= 0
+          ? divNum
           : null;
+      const safeMinDte = Number.isFinite(s.minDte) ? Math.max(0, s.minDte) : 3;
+      const safeMaxDte = Number.isFinite(s.maxDte) ? Math.max(safeMinDte, s.maxDte) : Math.max(safeMinDte, 45);
+      const safeHoldDays = Number.isFinite(s.holdDays) ? Math.max(0, s.holdDays) : 0;
+      const safeMaxCap = Number.isFinite(s.maxCapital) ? Math.max(0, s.maxCapital) : 0;
+      const safeSynthSpot =
+        s.source === 'synthetic' && Number.isFinite(s.syntheticSpot) ? Math.max(0, s.syntheticSpot) : 0;
+      const effRvIv = s.rvIvUserOverridden
+        ? Math.min(5.0, Math.max(0.05, Number.isFinite(s.rvIvRatio) ? s.rvIvRatio : defaultRvIvRatio(cleanSym)))
+        : defaultRvIvRatio(cleanSym);
 
       const resp = await fetch('/api/scan', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
         body: JSON.stringify({
-          symbol: s.symbol.trim().toUpperCase() || 'SPY',
+          symbol: cleanSym,
           source: s.source,
           term_regime: s.termRegime,
-          synthetic_spot: s.source === 'synthetic' ? s.syntheticSpot : 0,
+          synthetic_spot: safeSynthSpot,
           dividend_amount: divParsed,
           client_secret: s.clientSecret,
           refresh_token: s.refreshToken,
-          min_dte: s.minDte,
-          max_dte: s.maxDte,
-          hold_days: s.holdDays,
-          max_capital: s.maxCapital,
-          min_band_sigma: s.minBandSigma,
+          min_dte: safeMinDte,
+          max_dte: safeMaxDte,
+          hold_days: safeHoldDays,
+          max_capital: safeMaxCap,
+          min_band_sigma: Number.isFinite(s.minBandSigma) ? Math.max(0, s.minBandSigma) : 1.0,
           spot_vol_beta: s.betaUserOverridden ? s.spotVolBeta : null,
           rank_mode: s.rankMode,
           allow_fallback: !s.liveOnly,
           live_only: s.liveOnly,
-          rv_iv_ratio: s.rvIvUserOverridden ? s.rvIvRatio : null,
+          rv_iv_ratio: effRvIv,
           robust_policy: s.robustPolicy,
         }),
       });
@@ -534,7 +545,18 @@ export const useAppStore = create<AppState>((set, get) => ({
       // Ignore stale overlapping scan responses
       if (reqId !== scanRequestSeq) return;
       if (!resp.ok) {
-        throw new Error(typeof data.detail === 'string' ? data.detail : 'Surface scan failed');
+        let msg = 'Surface scan failed';
+        if (typeof data.detail === 'string') {
+          msg = data.detail;
+        } else if (Array.isArray(data.detail) && data.detail.length > 0) {
+          msg = data.detail
+            .map((e: { loc?: (string | number)[]; msg?: string }) => {
+              const field = Array.isArray(e.loc) ? e.loc.filter((x) => x !== 'body').join('.') : '';
+              return field ? `${field}: ${e.msg ?? 'invalid'}` : (e.msg ?? 'invalid');
+            })
+            .join('; ');
+        }
+        throw new Error(msg);
       }
 
       const nextCandidates: DiscoveredCandidate[] = data.candidates || [];
