@@ -50,7 +50,8 @@ VALID_RANK_MODES = ("balanced", "buffer", "expectancy", "score")
 
 DELTA_LIMIT_SHARES = 10.0  # |net delta| in underlying shares
 SIGMA_LADDER = (2.0, 1.5, 1.25, 1.0, 0.75)
-MAX_LEGS = 8
+MAX_LEGS = 6
+MAX_TOTAL_CONTRACTS = 10
 MIN_MARGIN_USD = 2.0
 
 # Dense symmetric two-sided scenario universe in units of sd_eval = spot * sigma_ref * sqrt(eval_days / 365)
@@ -421,6 +422,7 @@ def search_milp_structures(
     rv_iv_ratio: float = 0.90,
     robust_policy: str = "iv_robust",
     max_leg_qty: int = 3,
+    max_total_contracts: int = MAX_TOTAL_CONTRACTS,
     diagnostics: Optional[dict] = None,
     min_band_sigma: float = 1.0,
     rank_mode: str = "balanced",
@@ -538,10 +540,12 @@ def search_milp_structures(
             r = np.zeros(nv); r[N + i] = 1.0; r[3 * N + i] = -1.0; add_row(r, 0.0, np.inf)
             r = np.zeros(nv); r[2 * N + i] = 1.0; r[3 * N + i] = 1.0; add_row(r, -np.inf, 1.0)
 
-        # 2. Free-form 3..8 legs, at least 1 long & 1 short
+        # 2. Practical executability: 3..MAX_LEGS legs (<=6), total contracts <= max_total_contracts (<=10)
         r = np.zeros(nv); r[izb] = 1.0; r[izs] = 1.0; add_row(r, 3.0, float(MAX_LEGS))
         r = np.zeros(nv); r[izb] = 1.0; add_row(r, 1.0, np.inf)
         r = np.zeros(nv); r[izs] = 1.0; add_row(r, 1.0, np.inf)
+        r_tot = np.zeros(nv); r_tot[iqp] = 1.0; r_tot[iqm] = 1.0
+        add_row(r_tot, 2.0, float(max(4, int(max_total_contracts))))
 
         # 3. Genuine multi-expiration structure when window has >= 2 expiries (front short + back long)
         if len(win) >= 2:
@@ -661,6 +665,10 @@ def search_milp_structures(
                                 r[2 * N + i] = 1.0
                                 r[3 * N + i] = 1.0
                         ex_r.append(r); ex_l.append(1.0); ex_u.append(np.inf)
+                else:
+                    # Standard profiles cap at 5 legs (6 max reserved for 3-Exp hybrids)
+                    r_leg5 = np.zeros(nv); r_leg5[izb] = 1.0; r_leg5[izs] = 1.0
+                    ex_r.append(r_leg5); ex_l.append(3.0); ex_u.append(5.0)
                 for sup in prior_supports[-2:]:
                     r = np.zeros(nv)
                     for idx in sup:

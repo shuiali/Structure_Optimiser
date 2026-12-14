@@ -658,7 +658,8 @@ def test_forward_variance_conserved_iv_contango_vs_backwardation_parity():
     py_contango = forward_variance_conserved_iv(
         iv_j=0.195, leg_dte=26.0, front_dte=5.0, front_atm_iv=0.22, days_forward=3.0, back_atm_iv=0.24
     )
-    assert py_contango == pytest.approx(0.195, abs=1e-12)
+    # Two-way forward-variance conservation: in contango (front < back), remaining back IV expands
+    assert py_contango > 0.195
 
     py_back = forward_variance_conserved_iv(
         iv_j=0.195, leg_dte=26.0, front_dte=5.0, front_atm_iv=0.35, days_forward=3.0, back_atm_iv=0.22
@@ -681,7 +682,7 @@ console.log(JSON.stringify({{ c, b }}));
         check=True,
     )
     res = json.loads(proc.stdout.strip())
-    assert res["c"] == pytest.approx(0.195, abs=1e-12)
+    assert abs(res["c"] - py_contango) < 1e-6
     assert abs(res["b"] - py_back) < 1e-6
 
 
@@ -1791,6 +1792,124 @@ console.log(JSON.stringify(out));
         assert abs(r["pyAtm"] - r["tsAtm"]) < 0.05, f"ATM P&L mismatch on {r['name']}: {r}"
         assert r["pyAudit"] == r["tsAudit"], f"Audit mismatch on {r['name']}: {r}"
         assert r["thMismatch"] <= 0.01, f"tradingHoursOnly fast-eval mismatch on {r['name']}: {r['thMismatch']}"
+
+
+@pytest.mark.parametrize(
+    "label,exp_ivs",
+    [
+        ("steep_contango", [("2026-12-16", 3.0, 0.28), ("2026-12-18", 5.0, 0.45), ("2026-12-26", 13.0, 0.40)]),
+        ("backwardation", [("2026-12-16", 3.0, 0.45), ("2026-12-18", 5.0, 0.35), ("2026-12-26", 13.0, 0.30)]),
+    ],
+)
+def test_v32_two_way_forward_variance_no_arbitrage_and_executability_caps(label: str, exp_ivs):
+    """
+    Hotfix v3.2 Hard No-Arbitrage & Executability Gate:
+      - On BOTH steep contango (3d=28%, 5d=45%, 13d=40%) AND backwardation (3d=45%, 5d=35%, 13d=30%),
+        100% of MILP candidates must have Fair_EV_RN <= $1.00 (no contango/backwardation arbitrage mirage!).
+      - Every MILP candidate obeys practical executability: <= 6 legs and <= 10 total contracts.
+    """
+    import math
+
+    spot = 126.78
+    r = RISK_FREE_RATE
+    today = date(2026, 12, 13)
+    raw = []
+    strikes = [round(spot + k, 1) for k in range(-16, 17, 2)]
+    for exp, dte, atm_iv in exp_ivs:
+        T = dte / 365.0
+        F = spot * math.exp(r * T)
+        for k in strikes:
+            for right in ("C", "P"):
+                p = black76_price_scalar(F, k, T, atm_iv, right, r)
+                if p < 0.04:
+                    continue
+                half_sp = max(0.01, round(p * 0.008, 2))
+                bid = max(0.01, round(p - half_sp, 2))
+                ask = round(p + half_sp, 2)
+                raw.append(
+                    OptionContract(
+                        symbol=f"NVDA_{exp}_{k:g}{right}",
+                        expiration=exp,
+                        dte=dte,
+                        strike=k,
+                        right=right,
+                        bid=bid,
+                        ask=ask,
+                        mid=round(0.5 * (bid + ask), 4),
+                        iv=atm_iv,
+                        delta=0.5 if right == "C" else -0.5,
+                        gamma=0.02,
+                        theta=-0.05,
+                        vega=0.05,
+                        oi=1500,
+                        volume=500,
+                    )
+                )
+    curve, calibrated = calibrate_chain_black76(spot, raw, r=r, today_ref=today)
+    by_exp = group_by_exp(calibrated)
+    cands = search_milp_structures(
+        by_exp, spot, curve, hold_days=3.0, beta=-1.0, max_cap=0.0, rv_iv_ratio=1.0, time_budget_sec=8.0
+    )
+    for c in cands:
+        assert c["fair_ev_rn"] <= 1.00, (
+            f"[{label}] Arbitrage mirage Fair_EV_RN=${c['fair_ev_rn']:.2f} > $1.00 on {c['name']}"
+        )
+        assert len(c["legs"]) <= 6, f"Too many legs ({len(c['legs'])}) on {c['name']}"
+        tot_qty = sum(abs(l["qty"]) for l in c["legs"])
+        assert tot_qty <= 10, f"Too many total contracts ({tot_qty}) on {c['name']}"
+
+
+def test_no_1d_12h_payoff_break_from_stale_spot_vs_front_forward():
+    """
+    Regression test for the 1d 12h payoff break:
+      When equity spot lags option-implied front forward by $0.65 (typical weekend/after-hours quote),
+      calibrate_chain_black76 must NOT hallucinate a fake discrete dividend at 0.5 * front_dte = 1.5d
+      (1d 12h), and dragging days_forward across 1.49d -> 1.50d -> 1.51d must be completely smooth.
+    """
+    import math
+
+    spot = 126.78
+    implied_spot = 126.13  # $0.65 lower option-implied spot (weekend quote lag)
+    r = RISK_FREE_RATE
+    today = date(2026, 12, 13)
+    raw = []
+    for exp, dte in [("2026-12-16", 3.0), ("2026-12-18", 5.0), ("2026-12-23", 10.0)]:
+        T = dte / 365.0
+        F = implied_spot * math.exp(r * T)
+        for k in [120.0, 124.0, 126.0, 128.0, 130.0, 134.0]:
+            for right in ("C", "P"):
+                p = black76_price_scalar(F, k, T, 0.38, right, r)
+                raw.append(
+                    OptionContract(
+                        symbol=f"NVDA_{exp}_{k:g}{right}",
+                        expiration=exp,
+                        dte=dte,
+                        strike=k,
+                        right=right,
+                        bid=max(0.01, round(p - 0.02, 2)),
+                        ask=round(p + 0.02, 2),
+                        mid=round(p, 4),
+                        iv=0.38,
+                        delta=0.5 if right == "C" else -0.5,
+                        gamma=0.02,
+                        theta=-0.05,
+                        vega=0.05,
+                        oi=1000,
+                        volume=300,
+                    )
+                )
+    curve, calibrated = calibrate_chain_black76(spot, raw, r=r, today_ref=today)
+    assert len(curve.dividends) == 0, f"Hallucinated fake dividend at 1d 12h: {curve.dividends}"
+
+    by = group_by_exp(calibrated)
+    exps = list(by.keys())
+    pick = lambda ek, rt, kk: min([c for c in by[ek] if c.right == rt], key=lambda c: abs(c.strike - kk))
+    legs = [(pick(exps[0], "C", 128.0), -1), (pick(exps[1], "C", 128.0), 1)]
+    S_grid = np.linspace(115.0, 138.0, 47)
+    p_before = price_structure_grid(legs, spot, S_grid, 1.49, curve=curve, spot_vol_beta=-1.0)
+    p_after = price_structure_grid(legs, spot, S_grid, 1.51, curve=curve, spot_vol_beta=-1.0)
+    max_jump = float(np.max(np.abs(p_after - p_before)))
+    assert max_jump < 2.0, f"Discontinuous payoff jump of ${max_jump:.2f} across 1d 12h (1.5d)!"
 
 
 

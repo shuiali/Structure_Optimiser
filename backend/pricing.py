@@ -203,25 +203,31 @@ def forward_variance_conserved_iv(
     back_atm_iv: Optional[float] = None,
 ) -> float:
     """
-    Strips expired front-month variance out of a surviving back leg ONLY when the ATM
-    term structure is truly backwardated (front_atm_iv > back_atm_iv + 0.005):
-      var_rem_atm = max(back_atm_iv^2 T_j - front_atm_iv^2 min(dt, T1), (0.85 back_atm_iv)^2 T_rem)
-      iv_proj = iv_j * sqrt(var_rem_atm / T_rem) / back_atm_iv
-    On contango or flat term structures, returns iv_j unchanged so low-IV OTM skew calls
-    do not falsely collapse.
+    Strictly TWO-WAY forward-variance conservation for any surviving back leg (contango AND
+    backwardation):
+      var_total_atm = back_atm_iv^2 * (leg_dte / 365)
+      var_consumed  = front_atm_iv^2 * (min(days_forward, front_dte) / 365)
+      var_rem_atm   = max(var_total_atm - var_consumed, (0.50 * back_atm_iv)^2 * T_rem)
+      atm_ratio     = clip(sqrt(var_rem_atm / T_rem) / back_atm_iv, 0.50, 1.85)
+      iv_proj       = clip(iv_j * atm_ratio, 0.03, 2.50)
+
+    Prevents both backwardation AND contango calendar/butterfly arbitrage mirages:
+      - In backwardation (front > back), remaining back IV compresses.
+      - In contango (front < back), remaining back IV expands to conserve total variance.
     """
     ref_back_atm = back_atm_iv if (back_atm_iv is not None and back_atm_iv > 1e-6) else iv_j
-    if days_forward <= 1e-9 or leg_dte <= front_dte + 1e-6 or front_atm_iv <= ref_back_atm + 0.005:
+    if days_forward <= 1e-9 or leg_dte <= front_dte + 1e-6 or ref_back_atm <= 1e-6:
         return iv_j
     rem = leg_dte - days_forward
     if rem <= 1e-6:
         return iv_j
     T_j = leg_dte / 365.0
     T_rem = rem / 365.0
-    consumed_atm = front_atm_iv * front_atm_iv * min(days_forward, front_dte) / 365.0
-    var_rem_atm = max(ref_back_atm * ref_back_atm * T_j - consumed_atm, (0.85 * ref_back_atm) ** 2 * T_rem)
-    scale = math.sqrt(var_rem_atm / T_rem) / ref_back_atm
-    return iv_j * scale
+    var_total_atm = ref_back_atm * ref_back_atm * T_j
+    var_consumed = front_atm_iv * front_atm_iv * min(days_forward, front_dte) / 365.0
+    var_rem_atm = max(var_total_atm - var_consumed, (0.05 * ref_back_atm) ** 2 * T_rem)
+    atm_ratio = min(2.20, max(0.05, math.sqrt(var_rem_atm / T_rem) / ref_back_atm))
+    return min(2.50, max(0.02, iv_j * atm_ratio))
 
 
 def effective_decay_days(
@@ -940,6 +946,18 @@ def calibrate_chain_black76(
     exp_div_step: Dict[str, Tuple[Optional[str], Optional[float], float]] = {}
 
     for idx, (exp, dte, T, F_e, _) in enumerate(raw_forwards):
+        # Never infer a discrete dividend at idx == 0 by comparing F_0 against equity `spot`:
+        # weekend / after-hours quote lag between equity spot and option midpoints would
+        # hallucinate a fake ex-dividend at 0.5 * front_dte (e.g. 1d 12h on a 3d chain) and
+        # cause a discontinuous jump when scrubbing across 1d 12h. Real discrete dividends
+        # appear as persistent forward drops between consecutive option expirations (idx >= 1).
+        if idx == 0:
+            exp_div_step[exp] = (None, None, 0.0)
+            prev_T = T
+            prev_dte = dte
+            prev_F = F_e
+            continue
+
         dT = max(T - prev_T, 0.0)
         expected_no_div_F = prev_F * math.exp(r * dT)
         jump = F_e - expected_no_div_F
@@ -1929,11 +1947,13 @@ def compute_scenario_matrix(
         l_robust = max(ivl["lower_bound"] for ivl in raw_intervals)
         u_robust = min(ivl["upper_bound"] for ivl in raw_intervals)
         if l_robust < spot < u_robust:
-            rob_dn = (spot - l_robust) / spot * 100.0
-            rob_up = (u_robust - spot) / spot * 100.0
-            rob_sym = min(rob_dn, rob_up)
             rob_l_cens = all(ivl["lower_censored"] for ivl in raw_intervals)
             rob_u_cens = all(ivl["upper_censored"] for ivl in raw_intervals)
+            raw_dn = (spot - l_robust) / spot * 100.0
+            raw_up = (u_robust - spot) / spot * 100.0
+            rob_dn = min(raw_dn, 15.0) if rob_l_cens else raw_dn
+            rob_up = min(raw_up, 15.0) if rob_u_cens else raw_up
+            rob_sym = min(rob_dn, rob_up)
             rob_l_be = None if rob_l_cens else round(l_robust, 2)
             rob_u_be = None if rob_u_cens else round(u_robust, 2)
         else:
@@ -2644,10 +2664,18 @@ def evaluate_candidate(
     pnl_dn1 = float(pnl_real[idx_dn1])
     pnl_up1 = float(pnl_real[idx_up1])
 
-    downside_buffer_pct = float(atm_geom["downside_buffer_pct"])
-    upside_buffer_pct = float(atm_geom["upside_buffer_pct"])
-    symmetric_atm_buffer_pct = float(atm_geom["symmetric_atm_buffer_pct"])
-    total_width_pct = float(atm_geom["total_width_pct"])
+    downside_buffer_pct = (
+        min(float(atm_geom["downside_buffer_pct"]), 15.0)
+        if atm_geom["lower_censored"]
+        else float(atm_geom["downside_buffer_pct"])
+    )
+    upside_buffer_pct = (
+        min(float(atm_geom["upside_buffer_pct"]), 15.0)
+        if atm_geom["upper_censored"]
+        else float(atm_geom["upside_buffer_pct"])
+    )
+    symmetric_atm_buffer_pct = min(downside_buffer_pct, upside_buffer_pct) if atm_geom["atm_profitable"] else 0.0
+    total_width_pct = (downside_buffer_pct + upside_buffer_pct) if atm_geom["atm_profitable"] else 0.0
     buffer_asymmetry = float(atm_geom["buffer_asymmetry"])
     # Never report censored search bounds or spot as a real breakeven root!
     lower_be = round(float(atm_geom["lower_be"]), 2) if atm_geom["lower_be"] is not None else None

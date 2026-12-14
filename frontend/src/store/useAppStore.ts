@@ -104,6 +104,8 @@ export interface DiscoveredCandidate {
   upper_be: number | null;
   lower_search_bound?: number | null;
   upper_search_bound?: number | null;
+  lower_censored?: boolean;
+  upper_censored?: boolean;
   buffer_pct: number;
   downside_buffer_pct?: number;
   upside_buffer_pct?: number;

@@ -283,20 +283,21 @@ export function forwardVarianceConservedIv(
   backAtmIv?: number | null
 ): number {
   const refBackAtm = backAtmIv != null && backAtmIv > 1e-6 ? backAtmIv : ivJ;
-  if (daysForward <= 1e-9 || legDte <= frontDte + 1e-6 || frontAtmIv <= refBackAtm + 0.005) {
+  if (daysForward <= 1e-9 || legDte <= frontDte + 1e-6 || refBackAtm <= 1e-6) {
     return ivJ;
   }
   const rem = legDte - daysForward;
   if (rem <= 1e-6) return ivJ;
   const Tj = legDte / 365.0;
   const Trem = rem / 365.0;
+  const varTotalAtm = refBackAtm * refBackAtm * Tj;
   const consumedAtm = (frontAtmIv * frontAtmIv * Math.min(daysForward, frontDte)) / 365.0;
   const varRemAtm = Math.max(
-    refBackAtm * refBackAtm * Tj - consumedAtm,
-    (0.85 * refBackAtm) * (0.85 * refBackAtm) * Trem
+    varTotalAtm - consumedAtm,
+    0.05 * refBackAtm * (0.05 * refBackAtm) * Trem
   );
-  const scale = Math.sqrt(varRemAtm / Trem) / refBackAtm;
-  return ivJ * scale;
+  const atmRatio = Math.min(2.2, Math.max(0.05, Math.sqrt(varRemAtm / Trem) / refBackAtm));
+  return Math.min(2.5, Math.max(0.02, ivJ * atmRatio));
 }
 
 const AVG_WEIGHTED_MIN_PER_DAY = (0.35 * 7.0 * 1440.0 + 0.65 * 5.0 * 390.0) / 7.0;
@@ -1822,11 +1823,13 @@ export function computeScenarioMatrixClient(
     const lRob = Math.max(...rawIntervals.map((iv) => iv.lower_bound));
     const uRob = Math.min(...rawIntervals.map((iv) => iv.upper_bound));
     if (lRob < spot && spot < uRob) {
-      robDn = ((spot - lRob) / spot) * 100.0;
-      robUp = ((uRob - spot) / spot) * 100.0;
-      robSym = Math.min(robDn, robUp);
       robLCens = rawIntervals.every((iv) => iv.lower_censored);
       robUCens = rawIntervals.every((iv) => iv.upper_censored);
+      const rawDn = ((spot - lRob) / spot) * 100.0;
+      const rawUp = ((uRob - spot) / spot) * 100.0;
+      robDn = robLCens ? Math.min(rawDn, 15.0) : rawDn;
+      robUp = robUCens ? Math.min(rawUp, 15.0) : rawUp;
+      robSym = Math.min(robDn, robUp);
       robLBe = robLCens ? null : r2(lRob);
       robUBe = robUCens ? null : r2(uRob);
     }
@@ -2240,10 +2243,16 @@ export function computeFullPayoffBundle(
   spotGreeks.pnlPct =
     capital !== null && capital > 0 ? (spotGreeks.pnl / Math.max(capital, 50.0)) * 100.0 : null;
 
-  const downsideBufferPct = atmGeom.downside_buffer_pct;
-  const upsideBufferPct = atmGeom.upside_buffer_pct;
-  const symmetricAtmBufferPct = atmGeom.symmetric_atm_buffer_pct;
-  const totalWidthPct = atmGeom.total_width_pct;
+  const downsideBufferPct = atmGeom.lower_censored
+    ? Math.min(atmGeom.downside_buffer_pct, 15.0)
+    : atmGeom.downside_buffer_pct;
+  const upsideBufferPct = atmGeom.upper_censored
+    ? Math.min(atmGeom.upside_buffer_pct, 15.0)
+    : atmGeom.upside_buffer_pct;
+  const symmetricAtmBufferPct = atmGeom.atm_profitable
+    ? Math.min(downsideBufferPct, upsideBufferPct)
+    : 0.0;
+  const totalWidthPct = atmGeom.atm_profitable ? downsideBufferPct + upsideBufferPct : 0.0;
   const bufferAsymmetry = atmGeom.buffer_asymmetry;
   const bufferPct = totalWidthPct;
 
