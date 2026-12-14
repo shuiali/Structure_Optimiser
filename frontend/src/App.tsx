@@ -353,15 +353,59 @@ export const App: React.FC = () => {
                   {selectedCandidate?.exit_plan && (
                     <div
                       className="px-2 py-0.5 rounded-md bg-emerald-500/10 border border-emerald-500/30 flex items-center gap-1.5"
-                      title={`Exit Plan: Take 25% profit at +$${selectedCandidate.exit_plan.profit_target_25_usd.toFixed(0)} (${selectedCandidate.exit_plan.est_days_to_25pct !== null ? `~${selectedCandidate.exit_plan.est_days_to_25pct.toFixed(1)}d` : 'monitor'}) | Peak tent at ${selectedCandidate.exit_plan.optimal_hold_days.toFixed(1)}d of ${selectedCandidate.exit_plan.front_dte.toFixed(0)}d front | Exit near breakeven guard ${selectedCandidate.exit_plan.breakeven_exit_lower !== null ? `$${selectedCandidate.exit_plan.breakeven_exit_lower.toFixed(1)}` : 'OPEN'} / ${selectedCandidate.exit_plan.breakeven_exit_upper !== null ? `$${selectedCandidate.exit_plan.breakeven_exit_upper.toFixed(1)}` : 'OPEN'}`}
+                      title={`Exit Plan: (1) Take 25% profit at +$${selectedCandidate.exit_plan.profit_target_25_usd.toFixed(0)} (${selectedCandidate.exit_plan.profit_target_25_roc_pct.toFixed(1)}% ROC${selectedCandidate.exit_plan.est_days_to_25pct !== null ? `, ~${selectedCandidate.exit_plan.est_days_to_25pct.toFixed(1)}d at ATM` : ''}) | (2) Most favorable tent at ${selectedCandidate.exit_plan.optimal_hold_days.toFixed(1)}d of ${selectedCandidate.exit_plan.front_dte.toFixed(0)}d front | (3) Breakeven-approach exit guard at ${selectedCandidate.exit_plan.breakeven_exit_lower !== null ? `$${selectedCandidate.exit_plan.breakeven_exit_lower.toFixed(1)}` : 'OPEN'} / ${selectedCandidate.exit_plan.breakeven_exit_upper !== null ? `$${selectedCandidate.exit_plan.breakeven_exit_upper.toFixed(1)}` : 'OPEN'}`}
                     >
-                      <span className="text-[10px] text-emerald-300/80 font-sans">25% TP</span>
-                      <span className="text-emerald-300 font-semibold">
-                        +${selectedCandidate.exit_plan.profit_target_25_usd.toFixed(0)}
-                      </span>
-                      <span className="text-[10px] text-cyan-300">
-                        · Peak {selectedCandidate.exit_plan.optimal_hold_days.toFixed(1)}d
-                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const d25 = selectedCandidate.exit_plan?.est_days_to_25pct;
+                          if (d25 !== null && d25 !== undefined) {
+                            setField('isPlayingTimeLapse', false);
+                            setField('minutesForward', Math.round(Math.min(d25, frontDte) * 1440));
+                          }
+                        }}
+                        className="flex items-center gap-1 hover:underline cursor-pointer"
+                        title="Jump time scrubber to estimated 25% profit target"
+                      >
+                        <span className="text-[10px] text-emerald-300/80 font-sans">25% TP</span>
+                        <span className="text-emerald-300 font-semibold">
+                          +${selectedCandidate.exit_plan.profit_target_25_usd.toFixed(0)}
+                        </span>
+                      </button>
+                      <span className="text-slate-600">·</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const optD = selectedCandidate.exit_plan?.optimal_hold_days;
+                          if (optD !== undefined) {
+                            setField('isPlayingTimeLapse', false);
+                            setField('minutesForward', Math.round(Math.min(optD, frontDte) * 1440));
+                          }
+                        }}
+                        className="text-[10px] text-cyan-300 hover:underline cursor-pointer"
+                        title="Jump time scrubber to most favorable peak-tent horizon"
+                      >
+                        Peak {selectedCandidate.exit_plan.optimal_hold_days.toFixed(1)}d
+                      </button>
+                      {(selectedCandidate.exit_plan.breakeven_exit_lower !== null ||
+                        selectedCandidate.exit_plan.breakeven_exit_upper !== null) && (
+                        <>
+                          <span className="text-slate-600 hidden lg:inline">·</span>
+                          <span
+                            className="text-[10px] text-amber-300/90 hidden lg:inline"
+                            title="Breakeven-approach exit guard (80% of distance from spot to lower/upper BE)"
+                          >
+                            BE Guard{' '}
+                            {selectedCandidate.exit_plan.breakeven_exit_lower !== null
+                              ? `$${selectedCandidate.exit_plan.breakeven_exit_lower.toFixed(0)}`
+                              : 'OPEN'}
+                            /
+                            {selectedCandidate.exit_plan.breakeven_exit_upper !== null
+                              ? `$${selectedCandidate.exit_plan.breakeven_exit_upper.toFixed(0)}`
+                              : 'OPEN'}
+                          </span>
+                        </>
+                      )}
                     </div>
                   )}
 

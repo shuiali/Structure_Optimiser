@@ -287,7 +287,7 @@ export const TopCommandBar: React.FC = () => {
                   : 'text-[#94a3b8] hover:text-[#f8fafc]'
               }`}
             >
-              {holdDays === 0 ? 'Auto Tent' : 'Hold'}
+              {holdDays === 0 ? 'Auto 3–14d' : 'Fixed Hold'}
             </button>
             {holdDays > 0 && (
               <>
