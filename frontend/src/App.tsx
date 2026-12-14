@@ -248,30 +248,42 @@ export const App: React.FC = () => {
           {/* Main Workstation Canvas */}
           <main className="flex-1 flex flex-col min-w-0">
             {/* Active Structure KPI Header & Action Strip */}
-            <div className="px-3 py-2 bg-[#101723] border-b border-[#1e293b] flex flex-wrap items-center justify-between gap-2 shrink-0 select-none">
-              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 min-w-0">
-                <h1 className="text-[13px] font-bold text-[#f8fafc] truncate max-w-[280px]">
-                  {activeName}
-                </h1>
+            <div className="px-3.5 py-2.5 bg-[#0d1420] border-b border-[#1e293b] flex flex-wrap items-center justify-between gap-2.5 shrink-0 select-none">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 min-w-0">
+                <div className="flex items-center gap-2 min-w-0 pr-2 border-r border-[#1e293b]">
+                  <span
+                    className={`w-2 h-2 rounded-full shrink-0 ${
+                      bundle.audit.overall === 'PASS'
+                        ? 'bg-emerald-400 shadow-[0_0_8px_rgba(16,185,129,0.7)]'
+                        : bundle.audit.overall === 'WARN'
+                          ? 'bg-amber-400 shadow-[0_0_8px_rgba(245,158,11,0.6)]'
+                          : 'bg-rose-500 shadow-[0_0_8px_rgba(244,63,94,0.6)]'
+                    }`}
+                  />
+                  <h1 className="text-[13px] font-bold tracking-tight text-[#f8fafc] truncate max-w-[270px]">
+                    {activeName}
+                  </h1>
+                </div>
 
-                <div className="flex flex-wrap items-center gap-x-3.5 gap-y-0.5 text-[11px] font-mono">
-                  <span>
-                    <span className="text-[#94a3b8] font-sans mr-1">Entry:</span>
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono">
+                  <div className="px-2 py-0.5 rounded-md bg-[#070b12] border border-[#1e293b]/90 flex items-center gap-1.5">
+                    <span className="text-[10px] text-[#94a3b8] font-sans">Entry</span>
                     <span className="text-[#f8fafc] font-semibold">
                       {bundle.netDebit >= 0
                         ? `Dr $${bundle.netDebit.toFixed(0)}`
                         : `Cr $${Math.abs(bundle.netDebit).toFixed(0)}`}
                     </span>
-                  </span>
+                  </div>
 
-                  <span
+                  <div
+                    className="px-2 py-0.5 rounded-md bg-[#070b12] border border-[#1e293b]/90 flex items-center gap-1.5"
                     title={
                       bundle.isDefinedRisk && bundle.capital !== null
                         ? `Broker BPR: $${(bundle.estimatedBrokerBpr ?? 0).toFixed(0)} | Pathwise Max Loss: $${(bundle.theoreticalMaxLoss ?? bundle.capital).toFixed(0)} | Worst Loss: $${(bundle.modelledWorstLoss ?? 0).toFixed(0)} | -12% Crush Stress: $${(bundle.stressLoss12PctCrush ?? 0).toFixed(0)} | Net Debit: $${bundle.netDebit.toFixed(0)}`
                         : 'Undefined / Unbounded Risk: finite capital and ROC are suppressed'
                     }
                   >
-                    <span className="text-[#94a3b8] font-sans mr-1">BPR:</span>
+                    <span className="text-[10px] text-[#94a3b8] font-sans">BPR</span>
                     {bundle.isDefinedRisk && bundle.capital !== null ? (
                       <span className="text-amber-300 font-semibold">
                         ${bundle.capital.toFixed(0)}
@@ -281,10 +293,13 @@ export const App: React.FC = () => {
                         Undefined Risk
                       </span>
                     )}
-                  </span>
+                  </div>
 
-                  <span title="Modelled POP under configured RV/IV return distribution (not verified historical win rate)">
-                    <span className="text-[#94a3b8] font-sans mr-1">Model POP:</span>
+                  <div
+                    className="px-2 py-0.5 rounded-md bg-[#070b12] border border-[#1e293b]/90 flex items-center gap-1.5"
+                    title="Modelled POP under configured RV/IV return distribution (not verified historical win rate)"
+                  >
+                    <span className="text-[10px] text-[#94a3b8] font-sans">POP</span>
                     <span
                       className={`font-bold ${
                         bundle.modelledPop >= 68 ? 'text-emerald-400' : 'text-amber-300'
@@ -292,12 +307,13 @@ export const App: React.FC = () => {
                     >
                       {bundle.modelledPop.toFixed(1)}%
                     </span>
-                  </span>
+                  </div>
 
-                  <span
+                  <div
+                    className="px-2 py-0.5 rounded-md bg-[#070b12] border border-[#1e293b]/90 flex items-center gap-1.5"
                     title={`Physical EV (RV/IV=${rvIvRatio.toFixed(2)}): $${bundle.physicalEv.toFixed(2)} | Fair EV (RV=IV): $${bundle.fairEvRn.toFixed(2)} | Tail ES(5%): $${bundle.expectedShortfall5Pct.toFixed(0)}`}
                   >
-                    <span className="text-[#94a3b8] font-sans mr-1">Model EV:</span>
+                    <span className="text-[10px] text-[#94a3b8] font-sans">EV</span>
                     <span
                       className={`font-bold ${
                         bundle.physicalEv >= 0 ? 'text-emerald-400' : 'text-rose-400'
@@ -306,14 +322,15 @@ export const App: React.FC = () => {
                       {bundle.physicalEv >= 0 ? '+' : '-'}${Math.abs(bundle.physicalEv).toFixed(0)}
                       {bundle.rocEv !== null
                         ? ` (${bundle.rocEv >= 0 ? '+' : ''}${bundle.rocEv.toFixed(1)}%)`
-                        : ' (ROC N/A)'}
+                        : ' (N/A)'}
                     </span>
-                  </span>
+                  </div>
 
-                  <span
+                  <div
+                    className="px-2 py-0.5 rounded-md bg-[#070b12] border border-[#1e293b]/90 flex items-center gap-1.5"
                     title={`Smaller side ATM buffer: min(-${bundle.downsideBufferPct.toFixed(1)}%, +${bundle.upsideBufferPct.toFixed(1)}%) | Robust intersection: ${bundle.robustAtmBufferPct.toFixed(1)}%`}
                   >
-                    <span className="text-[#94a3b8] font-sans mr-1">SymBuf:</span>
+                    <span className="text-[10px] text-[#94a3b8] font-sans">SymBuf</span>
                     <span
                       className={`font-semibold ${
                         bundle.symmetricAtmBufferPct >= 1.25
@@ -325,17 +342,17 @@ export const App: React.FC = () => {
                     >
                       {bundle.symmetricAtmBufferPct.toFixed(1)}%
                     </span>
-                  </span>
+                  </div>
 
-                  <span>
-                    <span className="text-[#94a3b8] font-sans mr-1">MaxP:</span>
+                  <div className="px-2 py-0.5 rounded-md bg-[#070b12] border border-[#1e293b]/90 flex items-center gap-1.5">
+                    <span className="text-[10px] text-[#94a3b8] font-sans">MaxP</span>
                     <span className="text-emerald-400 font-semibold">
                       +${Math.max(0, bundle.maxProfit).toFixed(0)}
                     </span>
-                  </span>
+                  </div>
 
-                  <span className="hidden xl:inline">
-                    <span className="text-[#94a3b8] font-sans mr-1">BE:</span>
+                  <div className="hidden xl:flex px-2 py-0.5 rounded-md bg-[#070b12] border border-[#1e293b]/90 items-center gap-1.5">
+                    <span className="text-[10px] text-[#94a3b8] font-sans">BE</span>
                     <span className="text-slate-200">
                       {bundle.breakevens.length > 0
                         ? bundle.breakevens.map((b) => `$${b.toFixed(1)}`).join(' / ')
@@ -343,15 +360,15 @@ export const App: React.FC = () => {
                           ? 'OPEN'
                           : '—'}
                     </span>
-                  </span>
+                  </div>
 
-                  <span className="hidden 2xl:inline">
-                    <span className="text-[#94a3b8] font-sans mr-1">Stops:</span>
+                  <div className="hidden 2xl:flex px-2 py-0.5 rounded-md bg-[#070b12] border border-[#1e293b]/90 items-center gap-1.5">
+                    <span className="text-[10px] text-[#94a3b8] font-sans">Stops</span>
                     <span className="text-rose-300">
                       {bundle.lowerTrigger ? `$${bundle.lowerTrigger.toFixed(1)}` : 'Safe'} /{' '}
                       {bundle.upperTrigger ? `$${bundle.upperTrigger.toFixed(1)}` : 'Safe'}
                     </span>
-                  </span>
+                  </div>
                 </div>
               </div>
 
@@ -361,7 +378,7 @@ export const App: React.FC = () => {
                   type="button"
                   onClick={refreshActiveMarks}
                   title="Refresh live DXLink or synthetic quotes for active legs"
-                  className="h-7 px-2 rounded bg-[#090d14] hover:bg-[#172133] border border-[#1e293b] text-[11px] text-[#94a3b8] hover:text-[#f8fafc] flex items-center gap-1 cursor-pointer"
+                  className="h-7 px-2.5 rounded-md bg-[#070b12] hover:bg-[#152033] border border-[#1e293b] hover:border-[#334155] text-[11px] text-[#94a3b8] hover:text-[#f8fafc] flex items-center gap-1 transition cursor-pointer"
                 >
                   <RefreshCw className="w-3 h-3" />
                   <span className="hidden sm:inline">Marks</span>
@@ -370,7 +387,7 @@ export const App: React.FC = () => {
                 <button
                   type="button"
                   onClick={cloneActiveToCustom}
-                  className="h-7 px-2 rounded bg-[#090d14] hover:bg-[#172133] border border-[#1e293b] text-[11px] text-slate-300 flex items-center gap-1 cursor-pointer"
+                  className="h-7 px-2.5 rounded-md bg-[#070b12] hover:bg-[#152033] border border-[#1e293b] hover:border-[#334155] text-[11px] text-slate-300 hover:text-[#f8fafc] flex items-center gap-1 transition cursor-pointer"
                 >
                   <Copy className="w-3 h-3" />
                   <span>Clone</span>
@@ -380,7 +397,7 @@ export const App: React.FC = () => {
                   type="button"
                   disabled={candidates.length === 0}
                   onClick={exportScannerCsv}
-                  className="h-7 px-2 rounded bg-[#090d14] hover:bg-[#172133] disabled:opacity-40 border border-[#1e293b] text-[11px] text-slate-300 flex items-center gap-1 cursor-pointer"
+                  className="h-7 px-2.5 rounded-md bg-[#070b12] hover:bg-[#152033] disabled:opacity-40 border border-[#1e293b] hover:border-[#334155] text-[11px] text-slate-300 hover:text-[#f8fafc] flex items-center gap-1 transition cursor-pointer"
                 >
                   <Download className="w-3 h-3" />
                   <span>CSV</span>
@@ -390,7 +407,7 @@ export const App: React.FC = () => {
                   type="button"
                   disabled={activeLegs.length === 0}
                   onClick={() => setField('paperDrawerOpen', true)}
-                  className="h-7 px-3 rounded bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-slate-950 font-semibold text-[11px] flex items-center gap-1.5 cursor-pointer"
+                  className="h-7 px-3 rounded-md bg-gradient-to-r from-emerald-500 to-teal-400 hover:from-emerald-400 hover:to-teal-300 disabled:opacity-40 text-slate-950 font-semibold text-[11px] shadow-[0_1px_10px_rgba(16,185,129,0.28)] flex items-center gap-1.5 transition cursor-pointer"
                 >
                   <BookmarkPlus className="w-3.5 h-3.5" />
                   <span>Paper Trade</span>

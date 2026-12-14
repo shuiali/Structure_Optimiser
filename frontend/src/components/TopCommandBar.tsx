@@ -49,19 +49,19 @@ export const TopCommandBar: React.FC = () => {
   };
 
   return (
-    <header className="sticky top-0 z-30 border-b border-[#1e293b] bg-[#101723] select-none shrink-0">
+    <header className="sticky top-0 z-30 border-b border-[#1e293b] surface-glass select-none shrink-0">
       {/* Primary 52px Command Row */}
-      <div className="h-[52px] px-3 flex items-center justify-between gap-2 overflow-x-auto">
+      <div className="h-[52px] px-3.5 flex items-center justify-between gap-2 overflow-x-auto">
         {/* Brand + Live Ticker Readout */}
         <div className="flex items-center gap-2.5 shrink-0">
-          <div className="flex items-center gap-1.5">
-            <div className="w-6 h-6 rounded bg-emerald-500/15 border border-emerald-500/40 flex items-center justify-center text-emerald-400">
+          <div className="flex items-center gap-2">
+            <div className="w-6.5 h-6.5 rounded-md bg-gradient-to-br from-emerald-500/25 to-cyan-500/20 border border-emerald-500/40 flex items-center justify-center text-emerald-400 shadow-[0_0_12px_rgba(16,185,129,0.18)]">
               <Layers className="w-3.5 h-3.5" aria-hidden="true" />
             </div>
-            <span className="font-semibold text-[13px] tracking-tight text-[#f8fafc]">
+            <span className="font-bold text-[13px] tracking-tight text-[#f8fafc]">
               Option Architect
             </span>
-            <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[#0c121d] text-emerald-400 border border-[#1e293b]">
+            <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-[#070b12] text-emerald-400 border border-[#1e293b]">
               v2.0
             </span>
           </div>

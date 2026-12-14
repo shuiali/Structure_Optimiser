@@ -1188,6 +1188,28 @@ export const PayoffChartCanvas: React.FC<Props> = ({
             className="absolute inset-0 w-full h-full block cursor-crosshair"
           />
 
+          {/* Undefined-Risk ROC % Guard Overlay */}
+          {chartMode === 'pnl_roc' && (!bundle.isDefinedRisk || bundle.capital === null) && (
+            <div className="absolute inset-0 z-10 flex items-center justify-center bg-[#070b12]/80 backdrop-blur-[2px] p-4">
+              <div className="max-w-sm rounded-lg bg-[#0d1420] border border-rose-500/40 px-4 py-3 text-center shadow-2xl space-y-2">
+                <div className="text-[12px] font-semibold text-rose-300">
+                  % ROC Unavailable — Undefined Risk Position
+                </div>
+                <p className="text-[11px] text-[#94a3b8] leading-relaxed">
+                  Unbounded risk positions have no finite defined-risk capital denominator, so % ROC
+                  is intentionally suppressed rather than fabricated.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setField('chartMode', 'pnl_dollar')}
+                  className="px-3 py-1 rounded-md bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-300 text-[11px] font-semibold cursor-pointer"
+                >
+                  Switch to P&amp;L ($)
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Floating Precision Crosshair HUD */}
           {hoverInfo && (
             <div
@@ -1198,7 +1220,7 @@ export const PayoffChartCanvas: React.FC<Props> = ({
                     : hoverInfo.xPx + 14,
                 top: Math.max(12, Math.min(dims.h - 196, hoverInfo.yPx - 30)),
               }}
-              className="pointer-events-none absolute z-20 w-[268px] rounded bg-[#101723]/95 border border-[#334155] p-2 shadow-2xl text-[10px] font-mono space-y-1"
+              className="pointer-events-none absolute z-20 w-[268px] rounded-lg surface-glass border border-[#334155]/90 p-2.5 shadow-2xl text-[10px] font-mono space-y-1"
             >
               <div className="flex items-center justify-between border-b border-[#1e293b] pb-1">
                 <span className="text-[#f8fafc] font-bold text-[11px]">

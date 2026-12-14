@@ -1,10 +1,10 @@
 @import "tailwindcss";
 
 :root {
-  --bg-canvas: #090d14;
-  --bg-panel: #101723;
-  --bg-well: #0c121d;
-  --bg-hover: #172133;
+  --bg-canvas: #070b12;
+  --bg-panel: #0d1420;
+  --bg-well: #0a101a;
+  --bg-hover: #152033;
   --border-hairline: #1e293b;
   --border-strong: #334155;
   --text-primary: #f8fafc;
@@ -28,6 +28,8 @@ body,
   background-color: var(--bg-canvas);
   color: var(--text-primary);
   font-family: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 
 .font-mono,
@@ -42,11 +44,11 @@ body,
   height: 6px;
 }
 ::-webkit-scrollbar-track {
-  background: #090d14;
+  background: #070b12;
 }
 ::-webkit-scrollbar-thumb {
   background: #1e293b;
-  border-radius: 3px;
+  border-radius: 9999px;
 }
 ::-webkit-scrollbar-thumb:hover {
   background: #334155;
@@ -62,20 +64,21 @@ input[type="range"] {
 
 input[type="range"]::-webkit-slider-runnable-track {
   height: 4px;
-  border-radius: 2px;
-  background: #1e293b;
+  border-radius: 9999px;
+  background: linear-gradient(90deg, #1e293b 0%, #273549 100%);
 }
 
 input[type="range"]::-webkit-slider-thumb {
   -webkit-appearance: none;
   appearance: none;
-  width: 12px;
-  height: 12px;
+  width: 13px;
+  height: 13px;
   border-radius: 50%;
   background: #10b981;
-  border: 1.5px solid #f8fafc;
-  margin-top: -4px;
-  transition: transform 120ms ease;
+  border: 2px solid #f8fafc;
+  box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.25), 0 1px 4px rgba(0, 0, 0, 0.5);
+  margin-top: -4.5px;
+  transition: transform 120ms ease, box-shadow 120ms ease;
 }
 
 input[type="range"]:focus-visible::-webkit-slider-thumb {
@@ -84,7 +87,8 @@ input[type="range"]:focus-visible::-webkit-slider-thumb {
 }
 
 input[type="range"]:hover::-webkit-slider-thumb {
-  transform: scale(1.15);
+  transform: scale(1.16);
+  box-shadow: 0 0 0 4px rgba(16, 185, 129, 0.28), 0 2px 6px rgba(0, 0, 0, 0.6);
 }
 
 button:focus-visible,
@@ -94,6 +98,13 @@ textarea:focus-visible,
 a:focus-visible {
   outline: 1.5px solid #22d3ee;
   outline-offset: 1px;
+}
+
+/* Subtle glass surface helper */
+.surface-glass {
+  background: rgba(13, 20, 32, 0.92);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
 }
 
 @media (prefers-reduced-motion: reduce) {
